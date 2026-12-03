@@ -31,8 +31,10 @@
 --        stuck pointer/aim state is cleared on focus loss; root GUIs are re-parented if the game
 --        removes them.
 
+print("[Lunyx] loading v0.0.9")
+
 --// Environment
-local function ResolveEnv()
+local Env = (function()
 	if typeof(getgenv) == "function" then
 		local ok, env = pcall(getgenv)
 		if ok and typeof(env) == "table" then
@@ -40,8 +42,7 @@ local function ResolveEnv()
 		end
 	end
 	return _G
-end
-local Env = ResolveEnv()
+end)()
 
 --// Services
 local Players = game:GetService("Players")
@@ -49,102 +50,117 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local HttpService = game:GetService("HttpService")
-local Workspace = game:GetService("Workspace")
 
-local function WaitUntil(cond, timeout)
-	local t0 = os.clock()
-	while not cond() and (os.clock() - t0) < timeout do
-		task.wait(0.1)
+-- Luau caps a chunk at 200 locals, so new shared state lives in this one table.
+local Aux = {
+	Unloaded = false,
+	AimHeld = false,
+	AimInput = nil,
+	TripHook = nil,
+	Fail = 0,
+	Pointer = nil,
+	Bar = nil,
+	GuiParents = {},
+	TouchOnly = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled,
+	Renderer = "Drawing",
+	Font = 2,
+}
+
+local LocalPlayer
+do
+	local function WaitUntil(cond, timeout)
+		local t0 = os.clock()
+		while not cond() and (os.clock() - t0) < timeout do
+			task.wait(0.1)
+		end
+		return cond()
 	end
-	return cond()
+	WaitUntil(function()
+		return game:IsLoaded()
+	end, 15)
+	WaitUntil(function()
+		return Players.LocalPlayer ~= nil
+	end, 15)
+	LocalPlayer = Players.LocalPlayer
 end
-
-WaitUntil(function()
-	return game:IsLoaded()
-end, 15)
-if not WaitUntil(function()
-	return Players.LocalPlayer ~= nil
-end, 15) then
+if not LocalPlayer then
 	warn("[Lunyx] LocalPlayer not available; nothing was created")
 	return
 end
 
-local LocalPlayer = Players.LocalPlayer
-local Camera = Workspace.CurrentCamera
+local Camera = workspace.CurrentCamera
 
 local VERSION = "0.0.9"
 
 local hasMouseRel = (typeof(mousemoverel) == "function")
-local TouchOnly = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
 
 --// GUI roots: gethui, then CoreGui, then PlayerGui; first one that accepts the parent wins
-local GUI_NAMES = { "LunyxESP_UI", "LunyxESP_Draw" }
+do
+	local GUI_NAMES = { "LunyxESP_UI", "LunyxESP_Draw" }
 
-local function RootCandidates()
-	local list = {}
-	if typeof(gethui) == "function" then
-		local ok, hui = pcall(gethui)
-		if ok and typeof(hui) == "Instance" then
-			list[#list + 1] = { hui, "gethui" }
-		end
-	end
-	local okCore, core = pcall(game.GetService, game, "CoreGui")
-	if okCore and typeof(core) == "Instance" then
-		list[#list + 1] = { core, "CoreGui" }
-	end
-	local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-	if playerGui then
-		list[#list + 1] = { playerGui, "PlayerGui" }
-	end
-	return list
-end
-
---// Clean Re-Execution (also clears instances left by older versions that used _G)
-for _, holder in ipairs({ Env, _G }) do
-	if typeof(holder.LunyxCombatESP_Cleanup) == "function" then
-		pcall(holder.LunyxCombatESP_Cleanup)
-		holder.LunyxCombatESP_Cleanup = nil
-	end
-end
-
-for _, root in ipairs(RootCandidates()) do
-	pcall(function()
-		for _, child in ipairs(root[1]:GetChildren()) do
-			if table.find(GUI_NAMES, child.Name) then
-				child:Destroy()
+	local function RootCandidates()
+		local list = {}
+		if typeof(gethui) == "function" then
+			local ok, hui = pcall(gethui)
+			if ok and typeof(hui) == "Instance" then
+				list[#list + 1] = { hui, "gethui" }
 			end
 		end
-	end)
-end
+		local okCore, core = pcall(game.GetService, game, "CoreGui")
+		if okCore and typeof(core) == "Instance" then
+			list[#list + 1] = { core, "CoreGui" }
+		end
+		local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if playerGui then
+			list[#list + 1] = { playerGui, "PlayerGui" }
+		end
+		return list
+	end
 
-local GuiParents = {}
-
-local function CreateRootGui(name, displayOrder)
+	-- Clean re-execution (also clears instances left by older versions that used _G)
+	for _, holder in ipairs({ Env, _G }) do
+		if typeof(holder.LunyxCombatESP_Cleanup) == "function" then
+			pcall(holder.LunyxCombatESP_Cleanup)
+			holder.LunyxCombatESP_Cleanup = nil
+		end
+	end
 	for _, root in ipairs(RootCandidates()) do
-		local ok, gui = pcall(function()
-			local g = Instance.new("ScreenGui")
-			g.Name = name
-			g.ResetOnSpawn = false
-			g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-			g.DisplayOrder = displayOrder
-			g.IgnoreGuiInset = true
-			g.Parent = root[1]
-			if g.Parent == nil then
-				g:Destroy()
-				error("parent rejected", 0)
+		pcall(function()
+			for _, child in ipairs(root[1]:GetChildren()) do
+				if table.find(GUI_NAMES, child.Name) then
+					child:Destroy()
+				end
 			end
-			return g
 		end)
-		if ok and gui then
-			GuiParents[gui] = root
-			return gui
-		end
 	end
-	return nil
-end
 
-local UiGui = CreateRootGui("LunyxESP_UI", 9999999)
-if not UiGui then
+	function Aux.CreateGui(name, displayOrder)
+		for _, root in ipairs(RootCandidates()) do
+			local ok, gui = pcall(function()
+				local g = Instance.new("ScreenGui")
+				g.Name = name
+				g.ResetOnSpawn = false
+				g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+				g.DisplayOrder = displayOrder
+				g.IgnoreGuiInset = true
+				g.Parent = root[1]
+				if g.Parent == nil then
+					g:Destroy()
+					error("parent rejected", 0)
+				end
+				return g
+			end)
+			if ok and gui then
+				Aux.GuiParents[gui] = root
+				return gui
+			end
+		end
+		return nil
+	end
+
+	Aux.Gui = Aux.CreateGui("LunyxESP_UI", 9999999)
+end
+if not Aux.Gui then
 	warn("[Lunyx] no usable GUI parent (gethui, CoreGui and PlayerGui all failed); nothing was created")
 	return
 end
@@ -156,10 +172,8 @@ local function OnUnload(fn)
 	Cleanups[#Cleanups + 1] = fn
 end
 
-local Unloaded = false
-
 local function Unload()
-	Unloaded = true
+	Aux.Unloaded = true
 	local pending = Cleanups
 	Cleanups = {}
 	for i = #pending, 1, -1 do
@@ -183,7 +197,7 @@ local Config = {
 	MaxDistance = 1200,
 	ESPInterval = 0,
 	ToggleKey = Enum.KeyCode.RightShift,
-	TouchButtons = TouchOnly,
+	TouchButtons = Aux.TouchOnly,
 
 	Box = {
 		Enabled = true,
@@ -227,7 +241,7 @@ local Config = {
 		HoldKey = Enum.UserInputType.MouseButton2,
 		ToggleMode = false,
 		AimPart = "Head",
-		SteerMode = (hasMouseRel and not TouchOnly) and "MouseRel" or "CFrame",
+		SteerMode = (hasMouseRel and not Aux.TouchOnly) and "MouseRel" or "CFrame",
 		Priority = "Crosshair",
 		MaxRange = 1200,
 		FOV = 180,
@@ -601,13 +615,13 @@ local function BindCharacter(player, entry, character)
 end
 
 --// Renderer: native Drawing when it passes a probe, Frame-based fallback otherwise
-local FONT_PLEX = 2
+do
 do
 	local okFont, font = pcall(function()
 		return Drawing.Fonts.Plex
 	end)
 	if okFont and typeof(font) == "number" then
-		FONT_PLEX = font
+		Aux.Font = font
 	end
 end
 
@@ -639,9 +653,6 @@ local function ProbeDrawing()
 		pcall(function()
 			obj:Remove()
 		end)
-		if not okSet then
-			return false, "Drawing " .. class .. " rejected property writes"
-		end
 	end
 	return true
 end
@@ -655,7 +666,7 @@ local GUI_FONTS = {
 
 -- Mirrors the Drawing semantics this script relies on, including Transparency where 1 is opaque.
 local function BuildGuiRenderer()
-	local gui = CreateRootGui("LunyxESP_Draw", 9999998)
+	local gui = Aux.CreateGui("LunyxESP_Draw", 9999998)
 	if not gui then
 		warn("[Lunyx] no GUI parent for the fallback renderer; ESP drawing is disabled")
 		return function()
@@ -704,7 +715,7 @@ local function BuildGuiRenderer()
 			Center = false,
 			Outline = false,
 			OutlineColor = Color3.new(),
-			Font = FONT_PLEX,
+			Font = Aux.Font,
 		}
 
 		local inst, stroke
@@ -818,24 +829,24 @@ local function BuildGuiRenderer()
 	return Build, "GUI"
 end
 
-local Renderer = "Drawing"
-local DrawNew
 do
 	local okProbe, why = ProbeDrawing()
 	if okProbe and Env.LunyxForceGuiRenderer ~= true then
-		DrawNew = function(class)
+		Aux.Draw = function(class)
 			return Drawing.new(class)
 		end
 	else
 		if not okProbe then
 			warn("[Lunyx] Drawing library unusable (" .. tostring(why) .. "); using the GUI renderer")
 		end
-		DrawNew, Renderer = BuildGuiRenderer()
+		Aux.Draw, Aux.Renderer = BuildGuiRenderer()
 	end
 end
 
+end
+
 --// Drawing Pool
-local FOVCircle = DrawNew("Circle")
+local FOVCircle = Aux.Draw("Circle")
 FOVCircle.Thickness = 1.5
 FOVCircle.NumSides = 32
 FOVCircle.Filled = false
@@ -847,7 +858,7 @@ OnUnload(function()
 end)
 
 local function NewDrawing(class, props)
-	local obj = DrawNew(class)
+	local obj = Aux.Draw(class)
 	local ok, err = pcall(function()
 		for k, v in pairs(props) do
 			obj[k] = v
@@ -899,7 +910,7 @@ local function BuildEspDrawings(player)
 				Center = true,
 				Outline = true,
 				OutlineColor = Color3.fromRGB(8, 10, 14),
-				Font = FONT_PLEX,
+				Font = Aux.Font,
 				Size = Config.Name.Size,
 				Color = Config.Name.Color,
 				Text = Config.Name.UseDisplayName and player.DisplayName or player.Name,
@@ -909,7 +920,7 @@ local function BuildEspDrawings(player)
 				Center = true,
 				Outline = true,
 				OutlineColor = Color3.fromRGB(8, 10, 14),
-				Font = FONT_PLEX,
+				Font = Aux.Font,
 				Size = Config.Distance.Size,
 				Color = Config.Distance.Color,
 				Visible = false,
@@ -1190,9 +1201,6 @@ end
 
 --// Aimbot logic
 local AimHolding = false
-local TouchAimHeld = false
-local TouchAimInput = nil
-local AimTripHook = nil
 local ToggleAim = false
 local rng = Random.new()
 local lastVpX, lastVpY, lastFov = -1, -1, -1
@@ -1587,7 +1595,6 @@ end
 --// Render Loop
 local lastESPUpdate = 0
 local lastAimWarn = 0
-local aimFailStreak = 0
 
 local function DrawPlayerEsp(player, entry, data, now, camPos, maxRangeSq, showBox, showHp, showName, showDist, showTracer, showSkeleton)
 	if not Config.Enabled or (Config.Ignore.ESP and IsIgnored(player)) or not IsEntryValid(entry, player, true) then
@@ -1758,7 +1765,7 @@ local function OnRender(dt)
 	if Config.Aimbot.ToggleMode then
 		AimHolding = ToggleAim and canAim
 	else
-		AimHolding = (keyDown or TouchAimHeld) and canAim
+		AimHolding = (keyDown or Aux.AimHeld) and canAim
 	end
 	if not AimHolding then
 		MouseRemX, MouseRemY = 0, 0
@@ -1772,17 +1779,17 @@ local function OnRender(dt)
 
 	local aimOk, aimErr = pcall(StepAimbot, Camera, camCF, camPos, dt, now)
 	if aimOk then
-		aimFailStreak = 0
+		Aux.Fail = 0
 	else
 		MouseRemX, MouseRemY = 0, 0
-		aimFailStreak += 1
-		if aimFailStreak >= 30 then
-			aimFailStreak = 0
+		Aux.Fail += 1
+		if Aux.Fail >= 30 then
+			Aux.Fail = 0
 			Config.Aimbot.Enabled = false
 			AimHolding = false
 			warn("[Lunyx] aimbot disabled after repeated errors; last error: " .. tostring(aimErr))
-			if AimTripHook then
-				pcall(AimTripHook)
+			if Aux.TripHook then
+				pcall(Aux.TripHook)
 			end
 		end
 	end
@@ -1876,6 +1883,7 @@ OnUnload(function()
 	RunService:UnbindFromRenderStep("LunyxRender")
 end)
 
+do
 local function SafeCreateTracking(p)
 	local ok, err = pcall(CreatePlayerTracking, p)
 	if not ok then
@@ -1908,6 +1916,7 @@ OnUnload(function()
 	AddedConn:Disconnect()
 	RemovingConn:Disconnect()
 end)
+end
 
 --// Settings UI
 local FM, FB = Enum.Font.GothamMedium, Enum.Font.GothamBold
@@ -1960,8 +1969,6 @@ local CurrentTab = nil
 local activeSliderUpdater = nil
 local draggingWindow = false
 local dragStart, startPos
-local ActivePointer = nil
-local TouchBar = nil
 
 local ActivePopupClose = nil
 local ActivePopupRects = nil
@@ -2040,7 +2047,7 @@ end
 
 local WIN_W, WIN_H, HEADER_H, SIDE_W = 580, 430, 48, 142
 
-local ScreenGui = UiGui
+local ScreenGui = Aux.Gui
 OnUnload(function()
 	ScreenGui:Destroy()
 end)
@@ -2053,10 +2060,10 @@ do
 			exec = ver and (name .. " " .. tostring(ver)) or name
 		end
 	end
-	local root = GuiParents[UiGui]
+	local root = Aux.GuiParents[Aux.Gui]
 	local files = typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function"
 	print(("[Lunyx] v%s | executor=%s | ui=%s | renderer=%s | mousemoverel=%s | files=%s | touchOnly=%s"):format(
-		VERSION, exec, root and root[2] or "?", Renderer, tostring(hasMouseRel), tostring(files), tostring(TouchOnly)))
+		VERSION, exec, root and root[2] or "?", Aux.Renderer, tostring(hasMouseRel), tostring(files), tostring(Aux.TouchOnly)))
 end
 
 local Main = Make("CanvasGroup", {
@@ -2277,8 +2284,8 @@ UIConns[#UIConns + 1] = RunService.Heartbeat:Connect(function(dt)
 		end
 		InfoFps.Text = tostring(fps)
 		InfoPlayers.Text = tostring(count)
-		if not Unloaded then
-			for gui, root in pairs(GuiParents) do
+		if not Aux.Unloaded then
+			for gui, root in pairs(Aux.GuiParents) do
 				if gui.Parent == nil then
 					pcall(function()
 						gui.Parent = root[1]
@@ -2291,7 +2298,7 @@ UIConns[#UIConns + 1] = RunService.Heartbeat:Connect(function(dt)
 end)
 
 --// Window behaviour
-local function FitScale()
+function Aux.Fit()
 	local size = ScreenGui.AbsoluteSize
 	if size.X <= 0 or size.Y <= 0 then
 		return 1
@@ -2301,7 +2308,7 @@ end
 
 UIConns[#UIConns + 1] = ScreenGui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
 	if menuOpen then
-		MainScale.Scale = FitScale()
+		MainScale.Scale = Aux.Fit()
 	end
 end)
 
@@ -2314,11 +2321,11 @@ local function SetMenu(open)
 	if not open then
 		draggingWindow = false
 		activeSliderUpdater = nil
-		ActivePointer = nil
+		Aux.Pointer = nil
 	end
 	if open then
 		Main.Visible = true
-		Tween(MainScale, { Scale = FitScale() }, 0.22, Enum.EasingStyle.Back)
+		Tween(MainScale, { Scale = Aux.Fit() }, 0.22, Enum.EasingStyle.Back)
 		Tween(Main, { GroupTransparency = 0 }, 0.18)
 	else
 		Tween(MainScale, { Scale = 0.94 }, 0.14)
@@ -2365,7 +2372,7 @@ Header.InputBegan:Connect(function(input)
 	end
 	CloseAnyPopup()
 	draggingWindow = true
-	ActivePointer = input
+	Aux.Pointer = input
 	dragStart = input.Position
 	startPos = Main.Position
 end)
@@ -2560,7 +2567,7 @@ local function AddSlider(page, labelText, path, minVal, maxVal, step, suffix, on
 	hit.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			activeSliderUpdater = Update
-			ActivePointer = input
+			Aux.Pointer = input
 			Update(input.Position.X)
 		end
 	end)
@@ -2885,7 +2892,7 @@ local function AddColor(page, labelText, get, set)
 					set(Color3.fromHSV(h, s, v))
 				end
 				activeSliderUpdater = Update
-				ActivePointer = input
+				Aux.Pointer = input
 				Update(input.Position.X)
 			end
 		end)
@@ -3278,8 +3285,8 @@ local Defaults = Serialize()
 
 local function ApplyAll()
 	UpdateStatus()
-	if TouchBar then
-		TouchBar.Visible = Config.TouchButtons
+	if Aux.Bar then
+		Aux.Bar.Visible = Config.TouchButtons
 	end
 	Watermark.Visible = Config.Watermark
 	StickyEntry = nil
@@ -3292,7 +3299,8 @@ local function ApplyAll()
 	end
 end
 
-local function DecodeConfig(raw)
+local function ReadConfigFile()
+	local function DecodeConfig(raw)
 	if typeof(raw) ~= "string" or #raw > 262144 then
 		return nil
 	end
@@ -3305,7 +3313,6 @@ local function DecodeConfig(raw)
 	return nil
 end
 
-local function ReadConfigFile()
 	if canFile then
 		for _, name in ipairs({ CONFIG_FILE, LEGACY_CONFIG_FILE }) do
 			local okExists, exists = pcall(isfile, name)
@@ -3522,8 +3529,8 @@ AddToggle(PageSet, "Watermark", { "Watermark" }, function(v)
 	Watermark.Visible = v
 end)
 AddToggle(PageSet, "On-screen buttons", { "TouchButtons" }, function(v)
-	if TouchBar then
-		TouchBar.Visible = v
+	if Aux.Bar then
+		Aux.Bar.Visible = v
 	end
 end)
 AddSection(PageSet, "Config")
@@ -3541,8 +3548,9 @@ SelectTab("Aimbot")
 SetMenu(true)
 
 --// Touch controls
-TouchBar = Make("Frame", {
-	Name = "TouchBar", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -20, 0.5, 0),
+do
+Aux.Bar = Make("Frame", {
+	Name = "Aux.Bar", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -20, 0.5, 0),
 	Size = UDim2.fromOffset(64, 140), BackgroundTransparency = 1, Visible = Config.TouchButtons, ZIndex = 20,
 	Parent = ScreenGui,
 })
@@ -3551,7 +3559,7 @@ local function TouchButton(label, y)
 	local btn = Make("TextButton", {
 		Position = UDim2.fromOffset(0, y), Size = UDim2.fromOffset(64, 64), BackgroundColor3 = UI.BgMain,
 		BackgroundTransparency = 0.15, AutoButtonColor = false, Font = FB, Text = label, TextColor3 = UI.Text,
-		TextSize = 14, ZIndex = 20, Parent = TouchBar,
+		TextSize = 14, ZIndex = 20, Parent = Aux.Bar,
 	})
 	Round(btn, 14)
 	local st = Stroke(btn, UI.Accent, 1.5)
@@ -3581,21 +3589,23 @@ TouchAimBtn.InputBegan:Connect(function(input)
 		ToggleAim = not ToggleAim
 		return
 	end
-	TouchAimHeld = true
-	TouchAimInput = input
+	Aux.AimHeld = true
+	Aux.AimInput = input
 end)
 
 UIConns[#UIConns + 1] = RunService.Heartbeat:Connect(function()
-	if TouchBar.Visible then
+	if Aux.Bar.Visible then
 		TouchAimBtn.BackgroundColor3 = AimHolding and UI.Accent or UI.BgMain
 	end
 end)
 
-AimTripHook = function()
+Aux.TripHook = function()
 	Notify("Aimbot disabled after repeated errors - see output")
 	for _, fn in ipairs(Refreshers) do
 		pcall(fn)
 	end
+end
+
 end
 
 --// Input
@@ -3621,16 +3631,9 @@ local InputBeganConn = UserInputService.InputBegan:Connect(function(input, proce
 	end
 end)
 
-local function IsPointerMove(input)
-	local t = input.UserInputType
-	if t == Enum.UserInputType.MouseMovement then
-		return true
-	end
-	return t == Enum.UserInputType.Touch and (ActivePointer == nil or input == ActivePointer)
-end
-
 local InputChangedConn = UserInputService.InputChanged:Connect(function(input)
-	if not IsPointerMove(input) then
+	local ut = input.UserInputType
+	if ut ~= Enum.UserInputType.MouseMovement and not (ut == Enum.UserInputType.Touch and (Aux.Pointer == nil or input == Aux.Pointer)) then
 		return
 	end
 	if draggingWindow then
@@ -3646,14 +3649,14 @@ local InputEndedConn = UserInputService.InputEnded:Connect(function(input)
 	local t = input.UserInputType
 	local isMouse = (t == Enum.UserInputType.MouseButton1)
 	local isTouch = (t == Enum.UserInputType.Touch)
-	if isMouse or (isTouch and (ActivePointer == nil or input == ActivePointer)) then
+	if isMouse or (isTouch and (Aux.Pointer == nil or input == Aux.Pointer)) then
 		draggingWindow = false
 		activeSliderUpdater = nil
-		ActivePointer = nil
+		Aux.Pointer = nil
 	end
-	if TouchAimInput and (input == TouchAimInput or (isMouse and TouchAimInput.UserInputType == Enum.UserInputType.MouseButton1)) then
-		TouchAimHeld = false
-		TouchAimInput = nil
+	if Aux.AimInput and (input == Aux.AimInput or (isMouse and Aux.AimInput.UserInputType == Enum.UserInputType.MouseButton1)) then
+		Aux.AimHeld = false
+		Aux.AimInput = nil
 	end
 end)
 
@@ -3665,9 +3668,9 @@ UIConns[#UIConns + 1] = UserInputService.WindowFocusReleased:Connect(function()
 	MouseRemX, MouseRemY = 0, 0
 	draggingWindow = false
 	activeSliderUpdater = nil
-	ActivePointer = nil
-	TouchAimHeld = false
-	TouchAimInput = nil
+	Aux.Pointer = nil
+	Aux.AimHeld = false
+	Aux.AimInput = nil
 	CloseAnyPopup()
 	if Listening then
 		Listening = nil
