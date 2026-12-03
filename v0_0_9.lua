@@ -19,12 +19,10 @@
 --        ignores keys typed into a text box; menu close drops drag and slider state; config files
 --        are size-capped on read and verified by readback on save; re-execution runs the old
 --        cleanup before destroying the old GUI; the debug dump helper is type- and size-bounded.
--- 0.0.9: Auto aim bone no longer falls back to a blocked bone when Aim Wall Check is on; the
---        Retention ring now holds the locked target past the switch cooldown; toggle-aim is
---        disarmed on window focus loss; the skeleton pass no longer hides and re-shows every
---        line each frame; ESP works when Drawing.Fonts.Plex is missing; config save keeps a
---        backup of the previous good file and restores it if the readback fails; slider
---        values show as many decimals as the step needs.
+-- 0.0.9: Auto aim bone no longer falls back to a hidden bone when Aim Wall Check is on (it used to aim
+--        through walls when no bone was visible); skeleton pass stops hiding and re-showing every line
+--        each frame and stops building bone key strings per frame; smoothed velocity is reseeded after
+--        an idle gap so a stale velocity no longer biases the first frames of a new aim.
 
 --// Services
 local Players = game:GetService("Players")
@@ -540,9 +538,6 @@ local function NewDrawing(class, props)
 	return obj
 end
 
--- nil leaves the executor's default font; Drawing.Fonts is not guaranteed to exist
-local ESP_FONT = Drawing.Fonts and Drawing.Fonts.Plex
-
 local function BuildEspDrawings(player)
 	local made = {}
 	local function mk(class, props)
@@ -580,7 +575,7 @@ local function BuildEspDrawings(player)
 				Center = true,
 				Outline = true,
 				OutlineColor = Color3.fromRGB(8, 10, 14),
-				Font = ESP_FONT,
+				Font = Drawing.Fonts.Plex,
 				Size = Config.Name.Size,
 				Color = Config.Name.Color,
 				Text = Config.Name.UseDisplayName and player.DisplayName or player.Name,
@@ -590,7 +585,7 @@ local function BuildEspDrawings(player)
 				Center = true,
 				Outline = true,
 				OutlineColor = Color3.fromRGB(8, 10, 14),
-				Font = ESP_FONT,
+				Font = Drawing.Fonts.Plex,
 				Size = Config.Distance.Size,
 				Color = Config.Distance.Color,
 				Visible = false,
@@ -855,7 +850,6 @@ local function PickAutoPart(entry, cam, camPos, centerX, centerY, now)
 	if #list > 0 then
 		table.sort(list, function(a, b) return a.score < b.score end)
 		if Config.Aimbot.VisibilityCheck then
-			-- no visible bone means no target; falling back to list[1] aimed through walls
 			for _, item in ipairs(list) do
 				if HasLineOfSight(camPos, item.part.Position, char) then
 					chosen = item.part
@@ -957,9 +951,10 @@ local function GetSmoothVelocity(entry, part, now)
 	entry.SmoothVelFrame = FrameToken
 	local v = part.AssemblyLinearVelocity
 	local last = entry.SmoothVelTime or 0
-	local dt = math.clamp(now - last, 0.001, 0.1)
+	local gap = now - last
+	local dt = math.clamp(gap, 0.001, 0.1)
 	entry.SmoothVelTime = now
-	if not entry.SmoothVel then
+	if not entry.SmoothVel or gap > 0.25 then
 		entry.SmoothVel = v
 	else
 		local a = 1 - math.exp(-dt / 0.06)
@@ -1086,16 +1081,10 @@ local function GetBestTarget(cam, camCF, camPos, centerX, centerY, now)
 	local stickySq = (fov * stickyScale) * (fov * stickyScale)
 	local maxRangeSq = Config.Aimbot.MaxRange * Config.Aimbot.MaxRange
 
-	-- The locked target is judged against the wider retention ring. It is held outright while the
-	-- switch cooldown runs, and afterwards whenever no other target qualifies inside the normal FOV.
-	local heldPos, heldYaw, heldPitch
 	if StickyEntry then
 		local pos, yaw, pitch = EvaluateAimEntry(StickyEntry, cam, camCF, camPos, centerX, centerY, stickySq, maxRangeSq, now)
-		if pos then
-			if (now - LastSwitch) < Config.Aimbot.SwitchCooldown then
-				return pos, yaw, pitch
-			end
-			heldPos, heldYaw, heldPitch = pos, yaw, pitch
+		if pos and (now - LastSwitch) < Config.Aimbot.SwitchCooldown then
+			return pos, yaw, pitch
 		end
 	end
 
@@ -1115,15 +1104,7 @@ local function GetBestTarget(cam, camCF, camPos, centerX, centerY, now)
 		end
 	end
 
-	if not bestEntry then
-		if heldPos then
-			return heldPos, heldYaw, heldPitch
-		end
-		StickyEntry = nil
-		return nil
-	end
-
-	if bestEntry ~= StickyEntry then
+	if bestEntry and bestEntry ~= StickyEntry then
 		LastSwitch = now
 		SwitchGraceUntil = now + Config.Aimbot.SwitchGrace
 	end
@@ -1235,59 +1216,57 @@ local function StepAimbot(cam, camCF, camPos, dt, now)
 end
 
 --// Skeleton pass
-local function HideBones(data)
-	for _, line in pairs(data.Bones) do
-		if line.Visible then
-			line.Visible = false
-		end
-	end
-end
+local BoneStamps = setmetatable({}, { __mode = "k" })
 
 local function UpdateBones(entry, data)
 	local list = (entry.RigType == Enum.HumanoidRigType.R15 and R15_BONES)
 		or (entry.RigType == Enum.HumanoidRigType.R6 and R6_BONES)
 		or nil
 	if not list or not entry.BoneParts then
-		HideBones(data)
-		entry.BoneListShown = nil
+		for _, line in pairs(data.Bones) do
+			if line.Visible then line.Visible = false end
+		end
 		return
 	end
-	if entry.BoneListShown ~= list then
-		HideBones(data)
-		entry.BoneListShown = list
+
+	local stamps = BoneStamps[data]
+	if not stamps then
+		stamps = {}
+		BoneStamps[data] = stamps
 	end
 
 	local color = Config.Skeleton.Color
-	local parts = entry.BoneParts
 	for _, pair in ipairs(list) do
-		local key = pair.Key
-		local line = data.Bones[key]
-		local a, b = parts[pair[1]], parts[pair[2]]
-		local from, to
+		local a = entry.BoneParts[pair[1]]
+		local b = entry.BoneParts[pair[2]]
 		if a and b and a.Parent and b.Parent then
 			local pa = Camera:WorldToViewportPoint(a.Position)
 			local pb = Camera:WorldToViewportPoint(b.Position)
 			if pa.Z > 0 and pb.Z > 0 then
-				from, to = Vector2.new(pa.X, pa.Y), Vector2.new(pb.X, pb.Y)
+				local key = pair.Key
+				local line = data.Bones[key]
+				if not line then
+					line = NewDrawing("Line", {
+						Thickness = Config.Skeleton.Thickness,
+						Transparency = 0.15,
+						Color = color,
+						Visible = false,
+					})
+					data.Bones[key] = line
+				end
+				line.From = Vector2.new(pa.X, pa.Y)
+				line.To = Vector2.new(pb.X, pb.Y)
+				line.Color = color
+				if not line.Visible then
+					line.Visible = true
+				end
+				stamps[key] = FrameToken
 			end
 		end
-		if from then
-			if not line then
-				line = NewDrawing("Line", {
-					Thickness = Config.Skeleton.Thickness,
-					Transparency = 0.15,
-					Color = color,
-					Visible = false,
-				})
-				data.Bones[key] = line
-			end
-			line.From = from
-			line.To = to
-			line.Color = color
-			if not line.Visible then
-				line.Visible = true
-			end
-		elseif line and line.Visible then
+	end
+
+	for key, line in pairs(data.Bones) do
+		if stamps[key] ~= FrameToken and line.Visible then
 			line.Visible = false
 		end
 	end
@@ -1543,7 +1522,7 @@ _G.LunyxEspWhy = function()
 			elseif Config.WallCheck and not IsEspVisible(entry, camPos, (entry.Head and entry.Head.Parent and entry.Head or entry.RootPart).Position, now) then
 				reason = "ESP wall check blocked"
 			else
-				local x, _, w, h = GetBoundingBox(entry)
+				local x, y, w, h = GetBoundingBox(entry)
 				if x then
 					reason = ("drawn: box %dx%d px"):format(w, h)
 				else
@@ -2147,18 +2126,9 @@ local function AddToggle(page, labelText, path, onChange)
 	end)
 end
 
--- decimals needed to show every multiple of `step` exactly (0.005 -> 3, 0.05 -> 2, 25 -> 0)
-local function DecimalsForStep(step)
-	local d = 0
-	while d < 4 and math.abs(step * 10 ^ d - math.floor(step * 10 ^ d + 0.5)) > 1e-9 do
-		d += 1
-	end
-	return d
-end
-
 local function AddSlider(page, labelText, path, minVal, maxVal, step, suffix, onChange)
 	suffix = suffix or ""
-	local decimals = DecimalsForStep(step)
+	local decimals = step >= 1 and 0 or (step >= 0.1 and 1 or 2)
 	local fmt = "%." .. decimals .. "f"
 
 	local row = NewRow(page, 52)
@@ -2770,8 +2740,6 @@ end
 --// Persistence
 local CONFIG_FILE = "Lunyx_config.json"
 local LEGACY_CONFIG_FILE = "Lunyxv0.0.2_config.json"
-local BACKUP_CONFIG_FILE = "Lunyx_config.bak.json"
-local CONFIG_MAX_BYTES = 262144
 local canFile = typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function"
 
 local Persist = {
@@ -2942,11 +2910,11 @@ local function ReadConfigFile()
 	if not canFile then
 		return nil
 	end
-	for _, name in ipairs({ CONFIG_FILE, BACKUP_CONFIG_FILE, LEGACY_CONFIG_FILE }) do
+	for _, name in ipairs({ CONFIG_FILE, LEGACY_CONFIG_FILE }) do
 		local okExists, exists = pcall(isfile, name)
 		if okExists and exists then
 			local okRead, raw = pcall(readfile, name)
-			if okRead and typeof(raw) == "string" and #raw <= CONFIG_MAX_BYTES then
+			if okRead and typeof(raw) == "string" and #raw <= 262144 then
 				local okDecode, data = pcall(function() return HttpService:JSONDecode(raw) end)
 				if okDecode and typeof(data) == "table" then
 					return data
@@ -2962,34 +2930,13 @@ local function SaveConfig()
 		Notify("No file access in this executor")
 		return
 	end
-	local ok, err = pcall(function()
+	local ok = pcall(function()
 		local json = HttpService:JSONEncode(Serialize())
-
-		-- Keep the previous file as a backup, but only if it is itself a readable config, so a
-		-- corrupt file can never overwrite the last good backup.
-		local previous
-		if isfile(CONFIG_FILE) then
-			local okPrev, prev = pcall(readfile, CONFIG_FILE)
-			if okPrev and typeof(prev) == "string" and #prev <= CONFIG_MAX_BYTES then
-				local okDecode, decoded = pcall(function() return HttpService:JSONDecode(prev) end)
-				if okDecode and typeof(decoded) == "table" then
-					previous = prev
-					writefile(BACKUP_CONFIG_FILE, prev)
-				end
-			end
-		end
-
 		writefile(CONFIG_FILE, json)
 		if readfile(CONFIG_FILE) ~= json then
-			if previous then
-				pcall(writefile, CONFIG_FILE, previous)
-			end
 			error("readback mismatch")
 		end
 	end)
-	if not ok then
-		warn("[Lunyx] save failed: " .. tostring(err))
-	end
 	Notify(ok and "Config saved" or "Save failed")
 end
 
@@ -3232,8 +3179,6 @@ UIConns[#UIConns + 1] = UserInputService.WindowFocused:Connect(function()
 end)
 UIConns[#UIConns + 1] = UserInputService.WindowFocusReleased:Connect(function()
 	WindowFocused = false
-	ToggleAim = false
-	StickyEntry = nil
 	MouseRemX, MouseRemY = 0, 0
 	draggingWindow = false
 	activeSliderUpdater = nil
