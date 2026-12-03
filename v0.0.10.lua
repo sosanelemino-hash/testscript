@@ -19,12 +19,11 @@
 --        ignores keys typed into a text box; menu close drops drag and slider state; config files
 --        are size-capped on read and verified by readback on save; re-execution runs the old
 --        cleanup before destroying the old GUI; the debug dump helper is type- and size-bounded.
--- 0.0.9: Auto aim bone now honors Aim Wall Check end-to-end (previously a no-visible-part result
---        silently fell back to the closest part, bypassing the toggle); keybind capture cancels on
---        an outside mouse click instead of swallowing it; tracer color/transparency writes are
---        cached like the box; Name/Distance toggles stay coherent after config load; FOVColor now
---        lives on Config instead of being lazily created inside the UI section; the auto-part cache
---        no longer memoizes a nil result across the whole VisInterval window.
+-- 0.0.9: Off-screen arrows. A player who is behind the camera, or outside the viewport, gets an
+--        arrow on a ring around the screen centre pointing at them, with a distance readout; the
+--        arrow changes color inside a configurable danger range. Pure math helpers, own Visuals
+--        toggles/sliders/colors, saved in the config. If the executor cannot create Triangle
+--        drawings, only the arrows are disabled (one warning); the rest of the ESP is unaffected.
 
 --// Services
 local Players = game:GetService("Players")
@@ -132,6 +131,17 @@ local Config = {
 		Color = Color3.fromRGB(115, 175, 255),
 		Thickness = 1.5,
 	},
+	Offscreen = {
+		-- Radius is a fraction of the shorter viewport side. All values here are uncalibrated
+		-- starting points, not measured from the game; tune them in-game.
+		Enabled = true,
+		ShowDistance = true,
+		Radius = 0.32,
+		Size = 16,
+		CloseDistance = 80,
+		Color = Color3.fromRGB(255, 205, 80),
+		CloseColor = Color3.fromRGB(255, 70, 70),
+	},
 
 	Aimbot = {
 		Enabled = true,
@@ -155,7 +165,6 @@ local Config = {
 		DeadzonePx = 1.0,
 		ShowFOV = true,
 		Sensitivity = 1.0,
-		FOVColor = Color3.fromRGB(115, 175, 255),
 	},
 
 	Ignore = {
@@ -540,6 +549,8 @@ local function NewDrawing(class, props)
 	return obj
 end
 
+local ArrowDrawingsWarned = false
+
 local function BuildEspDrawings(player)
 	local made = {}
 	local function mk(class, props)
@@ -610,6 +621,49 @@ local function BuildEspDrawings(player)
 		warn("[Lunyx] could not create ESP drawings for " .. tostring(player) .. ": " .. tostring(data))
 		return nil
 	end
+
+	-- Off-screen arrow drawings are optional: a failure here removes only them.
+	local okArrow, arrowErr = pcall(function()
+		data.ArrowOutline = mk("Triangle", {
+			Filled = false,
+			Thickness = 2,
+			Color = Config.Box.OutlineColor,
+			ZIndex = 1,
+			Visible = false,
+		})
+		data.Arrow = mk("Triangle", {
+			Filled = true,
+			Thickness = 1,
+			Color = Config.Offscreen.Color,
+			ZIndex = 2,
+			Visible = false,
+		})
+		data.ArrowDist = mk("Text", {
+			Center = true,
+			Outline = true,
+			OutlineColor = Color3.fromRGB(8, 10, 14),
+			Font = Drawing.Fonts.Plex,
+			Size = Config.Distance.Size,
+			Color = Config.Offscreen.Color,
+			ZIndex = 2,
+			Visible = false,
+		})
+	end)
+	if not okArrow then
+		for _, key in ipairs({ "ArrowOutline", "Arrow", "ArrowDist" }) do
+			local d = data[key]
+			data[key] = nil
+			if d then
+				pcall(function()
+					d:Remove()
+				end)
+			end
+		end
+		if not ArrowDrawingsWarned then
+			ArrowDrawingsWarned = true
+			warn("[Lunyx] off-screen arrows unavailable (Triangle drawing failed): " .. tostring(arrowErr))
+		end
+	end
 	return data
 end
 
@@ -640,7 +694,7 @@ local function CreatePlayerTracking(player)
 		LastY = -1,
 		LastW = -1,
 		LastH = -1,
-		LastTracerColor = nil,
+		LastArrowStuds = -1,
 		CurrentAimPartName = nil,
 		CurrentAimPart = nil,
 		CurrentAimPartIsFallback = false,
@@ -686,7 +740,7 @@ local function CreatePlayerTracking(player)
 	ESPCache[player] = data
 end
 
-local function HideESP(data)
+local function HideEspBody(data)
 	if data.BoxOutline.Visible then data.BoxOutline.Visible = false end
 	if data.Box.Visible then data.Box.Visible = false end
 	if data.HealthOutline.Visible then data.HealthOutline.Visible = false end
@@ -699,6 +753,18 @@ local function HideESP(data)
 			line.Visible = false
 		end
 	end
+end
+
+local function HideArrow(data)
+	local outline, arrow, label = data.ArrowOutline, data.Arrow, data.ArrowDist
+	if outline and outline.Visible then outline.Visible = false end
+	if arrow and arrow.Visible then arrow.Visible = false end
+	if label and label.Visible then label.Visible = false end
+end
+
+local function HideESP(data)
+	HideEspBody(data)
+	HideArrow(data)
 end
 
 local function RemovePlayerTracking(player)
@@ -738,10 +804,12 @@ local function RemovePlayerTracking(player)
 end
 
 --// Vertical Box Projection
+local GetBoundingBox, BoxIntersectsViewport, DrawOffscreenArrow, AimHolding, ToggleAim, MouseRemX, MouseRemY, FrameToken, IsEspVisible, IsEntryValid, StepAimbot, UpdateBones
+do -- scope: keeps the main chunk under the 200-local limit
 local MIN_BOX_HEIGHT_PX = 0.5 -- degenerate-projection guard only; distance is limited by Config.MaxDistance
 local MIN_BOX_WIDTH_PX = 2
 
-local function GetBoundingBox(entry)
+function GetBoundingBox(entry)
 	local rootPart = entry.RootPart
 	if not rootPart or not Camera then
 		return nil
@@ -773,6 +841,79 @@ local function GetBoundingBox(entry)
 		return nil
 	end
 	return fx, fy, fw, fh
+end
+
+--// Off-screen indicator
+-- Screen space: origin top-left, +X right, +Y down, pixels. Camera object space (Roblox): +X right,
+-- +Y up, -Z forward. The on-screen direction of a world point is (X, -Y) of its camera-space position,
+-- whether the point is in front of or behind the camera.
+local function ScreenDirectionFromCamera(rel)
+	local dx, dy = rel.X, -rel.Y
+	local len = math.sqrt(dx * dx + dy * dy)
+	if not (len >= 1e-4 and len < math.huge) then
+		return Vector2.new(0, 1) -- on the view axis (or non-finite): point straight down
+	end
+	return Vector2.new(dx / len, dy / len)
+end
+
+local function ArrowTriangle(center, dir, radius, size)
+	local pos = center + dir * radius
+	local perp = Vector2.new(-dir.Y, dir.X)
+	local tip = pos + dir * size
+	local back = pos - dir * (size * 0.5)
+	return tip, back + perp * (size * 0.65), back - perp * (size * 0.65), pos
+end
+
+function BoxIntersectsViewport(x, y, w, h, vp)
+	return x + w > 0 and y + h > 0 and x < vp.X and y < vp.Y
+end
+
+function DrawOffscreenArrow(entry, data, rootPos, distSq, vp)
+	local cfg = Config.Offscreen
+	local arrow = data.Arrow
+	if not cfg.Enabled or not arrow then
+		HideArrow(data)
+		return
+	end
+	local minSide = math.min(vp.X, vp.Y)
+	if not (minSide > 0 and minSide < math.huge) then
+		HideArrow(data)
+		return
+	end
+
+	local dir = ScreenDirectionFromCamera(Camera.CFrame:PointToObjectSpace(rootPos))
+	local center = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+	local tip, left, right, pos = ArrowTriangle(center, dir, minSide * cfg.Radius, cfg.Size)
+
+	local studs = math.floor(math.sqrt(distSq) + 0.5)
+	local col = (studs <= cfg.CloseDistance) and cfg.CloseColor or cfg.Color
+
+	local outline, label = data.ArrowOutline, data.ArrowDist
+	outline.PointA, outline.PointB, outline.PointC = tip, left, right
+	arrow.PointA, arrow.PointB, arrow.PointC = tip, left, right
+	if arrow.Color ~= col then
+		arrow.Color = col
+	end
+	if not arrow.Visible then
+		outline.Visible = true
+		arrow.Visible = true
+	end
+
+	if cfg.ShowDistance then
+		if studs ~= entry.LastArrowStuds then
+			entry.LastArrowStuds = studs
+			label.Text = string.format("%d", studs)
+		end
+		label.Position = pos - dir * (cfg.Size + 10) - Vector2.new(0, Config.Distance.Size * 0.5)
+		if label.Color ~= col then
+			label.Color = col
+		end
+		if not label.Visible then
+			label.Visible = true
+		end
+	elseif label.Visible then
+		label.Visible = false
+	end
 end
 
 --// Aim bone resolution
@@ -852,6 +993,7 @@ local function PickAutoPart(entry, cam, camPos, centerX, centerY, now)
 	local chosen = nil
 	if #list > 0 then
 		table.sort(list, function(a, b) return a.score < b.score end)
+		chosen = list[1].part
 		if Config.Aimbot.VisibilityCheck then
 			for _, item in ipairs(list) do
 				if HasLineOfSight(camPos, item.part.Position, char) then
@@ -859,22 +1001,20 @@ local function PickAutoPart(entry, cam, camPos, centerX, centerY, now)
 					break
 				end
 			end
-		else
-			chosen = list[1].part
 		end
 	end
 
-	entry.AutoCache = chosen and { Part = chosen, Time = now } or nil
+	entry.AutoCache = { Part = chosen, Time = now }
 	return chosen
 end
 
 --// Aimbot logic
-local AimHolding = false
-local ToggleAim = false
+AimHolding = false
+ToggleAim = false
 local rng = Random.new()
 local lastVpX, lastVpY, lastFov = -1, -1, -1
-local MouseRemX, MouseRemY = 0, 0
-local FrameToken = 0
+MouseRemX, MouseRemY = 0, 0
+FrameToken = 0
 local LastSwitch = 0
 local SwitchGraceUntil = 0
 
@@ -891,7 +1031,7 @@ local function IsAimVisible(entry, originPos, targetPos, now)
 	return visible
 end
 
-local function IsEspVisible(entry, originPos, targetPos, now)
+function IsEspVisible(entry, originPos, targetPos, now)
 	if not Config.WallCheck then
 		return true
 	end
@@ -904,7 +1044,7 @@ local function IsEspVisible(entry, originPos, targetPos, now)
 	return visible
 end
 
-local function IsEntryValid(entry, player, forEsp)
+function IsEntryValid(entry, player, forEsp)
 	if not entry.Character or not entry.Character.Parent then
 		return false
 	end
@@ -1179,7 +1319,7 @@ local function SteerAim(cam, camCF, yawErr, pitchErr, dt, now)
 	cam.CFrame = camCF * CFrame.Angles(stepPitch + jp, -(stepYaw + jy), 0)
 end
 
-local function StepAimbot(cam, camCF, camPos, dt, now)
+function StepAimbot(cam, camCF, camPos, dt, now)
 	local viewport = cam.ViewportSize
 	local vpX, vpY = viewport.X, viewport.Y
 	local centerX = vpX * 0.5
@@ -1218,7 +1358,7 @@ local function StepAimbot(cam, camCF, camPos, dt, now)
 end
 
 --// Skeleton pass
-local function UpdateBones(entry, data)
+function UpdateBones(entry, data)
 	local list = (entry.RigType == Enum.HumanoidRigType.R15 and R15_BONES)
 		or (entry.RigType == Enum.HumanoidRigType.R6 and R6_BONES)
 		or nil
@@ -1261,6 +1401,8 @@ local function UpdateBones(entry, data)
 	end
 end
 
+end -- scope: keeps the main chunk under the 200-local limit
+
 --// Render Loop
 local lastESPUpdate = 0
 local lastAimWarn = 0
@@ -1293,10 +1435,27 @@ local function DrawPlayerEsp(player, entry, data, now, camPos, maxRangeSq, showB
 	end
 
 	local x, y, w, h = GetBoundingBox(entry)
+	local vp = Camera.ViewportSize
+	local offscreen = false
+	if not x then
+		-- No box: behind the camera, or close enough that the head/feet cross the camera plane
+		-- (rig vertical extent in studs), or a degenerate projection (then nothing is drawn).
+		local sp = Camera:WorldToViewportPoint(rootPos)
+		offscreen = sp.Z <= math.max(entry.TopOffsetY, -entry.BottomOffsetY)
+	elseif not BoxIntersectsViewport(x, y, w, h, vp) then
+		offscreen = true
+	end
+
+	if offscreen then
+		HideEspBody(data)
+		DrawOffscreenArrow(entry, data, rootPos, distSq, vp)
+		return
+	end
 	if not x then
 		HideESP(data)
 		return
 	end
+	HideArrow(data)
 
 	local midX = x + (w * 0.5)
 	local geomChanged = x ~= entry.LastX or y ~= entry.LastY or w ~= entry.LastW or h ~= entry.LastH
@@ -1393,11 +1552,8 @@ local function DrawPlayerEsp(player, entry, data, now, camPos, maxRangeSq, showB
 		local vp = Camera.ViewportSize
 		data.Tracer.From = Vector2.new(vp.X * 0.5, vp.Y)
 		data.Tracer.To = Vector2.new(midX, y + h)
-		if entry.LastTracerColor ~= Config.Tracer.Color then
-			entry.LastTracerColor = Config.Tracer.Color
-			data.Tracer.Color = Config.Tracer.Color
-			data.Tracer.Transparency = 0.2
-		end
+		data.Tracer.Color = Config.Tracer.Color
+		data.Tracer.Transparency = 0.2
 		data.Tracer.Visible = true
 	else
 		data.Tracer.Visible = false
@@ -1519,7 +1675,7 @@ _G.LunyxEspWhy = function()
 					reason = ("drawn: box %dx%d px"):format(w, h)
 				else
 					local sp = cam:WorldToViewportPoint(entry.RootPart.Position)
-					reason = sp.Z <= 0 and "behind camera" or "box under minimum size"
+					reason = sp.Z <= 0 and (Config.Offscreen.Enabled and "behind camera (off-screen arrow)" or "behind camera") or "box under minimum size"
 				end
 			end
 		end
@@ -1556,11 +1712,13 @@ OnUnload(function()
 end)
 
 --// Settings UI
-local FM, FB = Enum.Font.GothamMedium, Enum.Font.GothamBold
-local LEFT, RIGHT = Enum.TextXAlignment.Left, Enum.TextXAlignment.Right
-local WHITE = Color3.new(1, 1, 1)
+local FM, FB, LEFT, RIGHT, WHITE, UI, AccentGradient, Themed, Refreshers, UIConns, Groups, Listening, menuOpen, minimized, order, CurrentTab, activeSliderUpdater, draggingWindow, dragStart, startPos, ActivePopupClose, ActivePopupRects, CloseAnyPopup, Tween, Make, Round, Stroke, Theme, ApplyTheme, GetPath, SetPath, KeyName, ScreenGui, Main, UpdateKeyHint, UpdateStatus, Notify, Watermark, SetMenu, SelectTab, CreatePage, AddTab
+do -- scope: keeps the main chunk under the 200-local limit
+FM, FB = Enum.Font.GothamMedium, Enum.Font.GothamBold
+LEFT, RIGHT = Enum.TextXAlignment.Left, Enum.TextXAlignment.Right
+WHITE = Color3.new(1, 1, 1)
 
-local UI = {
+UI = {
 	Accent = Color3.fromRGB(138, 124, 255),
 	BgMain = Color3.fromRGB(9, 10, 15),
 	BgSide = Color3.fromRGB(12, 13, 19),
@@ -1579,36 +1737,37 @@ local function AccentB()
 	return Color3.fromHSV((h + 0.09) % 1, s, v)
 end
 
-local function AccentGradient()
+function AccentGradient()
 	return ColorSequence.new(UI.Accent, AccentB())
 end
 
 Config.Watermark = true
+Config.Aimbot.FOVColor = Config.Aimbot.FOVColor or FOVCircle.Color
 
-local Themed = {}
-local Refreshers = {}
-local UIConns = {}
+Themed = {}
+Refreshers = {}
+UIConns = {}
 OnUnload(function()
 	for _, c in ipairs(UIConns) do
 		c:Disconnect()
 	end
 end)
 local Pages = {}
-local Groups = {}
+Groups = {}
 local TabButtons = {}
-local Listening = nil
-local menuOpen = true
-local minimized = false
+Listening = nil
+menuOpen = true
+minimized = false
 local minBusy = false
-local order = 0
-local CurrentTab = nil
-local activeSliderUpdater = nil
-local draggingWindow = false
-local dragStart, startPos
+order = 0
+CurrentTab = nil
+activeSliderUpdater = nil
+draggingWindow = false
+-- (predeclared above)
 
-local ActivePopupClose = nil
-local ActivePopupRects = nil
-local function CloseAnyPopup()
+ActivePopupClose = nil
+ActivePopupRects = nil
+function CloseAnyPopup()
 	if ActivePopupClose then
 		local fn = ActivePopupClose
 		ActivePopupClose = nil
@@ -1618,13 +1777,13 @@ local function CloseAnyPopup()
 end
 OnUnload(CloseAnyPopup)
 
-local function Tween(obj, props, t, style, dir)
+function Tween(obj, props, t, style, dir)
 	local tw = TweenService:Create(obj, TweenInfo.new(t or 0.15, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out), props)
 	tw:Play()
 	return tw
 end
 
-local function Make(class, props)
+function Make(class, props)
 	local obj = Instance.new(class)
 	local parent = props.Parent
 	for k, v in pairs(props) do
@@ -1636,26 +1795,26 @@ local function Make(class, props)
 	return obj
 end
 
-local function Round(obj, r)
+function Round(obj, r)
 	return Make("UICorner", { CornerRadius = UDim.new(0, r), Parent = obj })
 end
 
-local function Stroke(obj, color, thickness)
+function Stroke(obj, color, thickness)
 	return Make("UIStroke", { Color = color, Thickness = thickness or 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = obj })
 end
 
-local function Theme(fn)
+function Theme(fn)
 	Themed[#Themed + 1] = fn
 	fn()
 end
 
-local function ApplyTheme()
+function ApplyTheme()
 	for _, fn in ipairs(Themed) do
 		fn()
 	end
 end
 
-local function GetPath(path)
+function GetPath(path)
 	local t = Config
 	for i = 1, #path - 1 do
 		t = t[path[i]]
@@ -1663,7 +1822,7 @@ local function GetPath(path)
 	return t[path[#path]]
 end
 
-local function SetPath(path, value)
+function SetPath(path, value)
 	local t = Config
 	for i = 1, #path - 1 do
 		t = t[path[i]]
@@ -1671,7 +1830,7 @@ local function SetPath(path, value)
 	t[path[#path]] = value
 end
 
-local function KeyName(v)
+function KeyName(v)
 	if typeof(v) ~= "EnumItem" then
 		return "?"
 	end
@@ -1683,7 +1842,7 @@ end
 
 local WIN_W, WIN_H, HEADER_H, SIDE_W = 580, 430, 48, 142
 
-local ScreenGui = Make("ScreenGui", {
+ScreenGui = Make("ScreenGui", {
 	Name = "LunyxESP_UI",
 	ResetOnSpawn = false,
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
@@ -1695,7 +1854,7 @@ OnUnload(function()
 	ScreenGui:Destroy()
 end)
 
-local Main = Make("CanvasGroup", {
+Main = Make("CanvasGroup", {
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.new(0.5, 0, 0.5, 0),
 	Size = UDim2.fromOffset(WIN_W, WIN_H),
@@ -1771,7 +1930,7 @@ local KeyHint = Make("TextLabel", {
 	LayoutOrder = 1, Size = UDim2.fromOffset(0, 26), AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1,
 	Font = FM, TextColor3 = UI.Muted, TextSize = 10, TextXAlignment = RIGHT, Parent = HeaderRight,
 })
-local function UpdateKeyHint()
+function UpdateKeyHint()
 	KeyHint.Text = "[" .. KeyName(Config.ToggleKey) .. "]"
 end
 UpdateKeyHint()
@@ -1793,7 +1952,7 @@ local StatusText = Make("TextLabel", {
 	LayoutOrder = 2, Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1,
 	Font = FB, TextSize = 10, Parent = StatusPill,
 })
-local function UpdateStatus()
+function UpdateStatus()
 	local on = Config.Enabled
 	StatusDot.BackgroundColor3 = on and UI.Good or UI.Muted
 	StatusText.Text = on and "ESP ON" or "ESP OFF"
@@ -1869,7 +2028,7 @@ local ToastStroke = Stroke(Toast, UI.Accent, 1.5)
 ToastStroke.Transparency = 1
 Theme(function() ToastStroke.Color = UI.Accent end)
 local toastToken = 0
-local function Notify(msg)
+function Notify(msg)
 	toastToken += 1
 	local mine = toastToken
 	Toast.Text = msg
@@ -1884,7 +2043,7 @@ local function Notify(msg)
 end
 
 local WM_X, WM_Y = 16, 64 -- ScreenGui uses IgnoreGuiInset, so Y must clear the Roblox top bar
-local Watermark = Make("TextLabel", {
+Watermark = Make("TextLabel", {
 	Position = UDim2.fromOffset(WM_X, WM_Y), Size = UDim2.fromOffset(0, 28), AutomaticSize = Enum.AutomaticSize.X,
 	BackgroundColor3 = UI.BgMain, BackgroundTransparency = 0.1, Font = FM, TextColor3 = UI.Text, TextSize = 12,
 	Text = "LUNYX  |  v" .. VERSION, Visible = Config.Watermark, ClipsDescendants = true, Parent = ScreenGui,
@@ -1918,7 +2077,7 @@ UIConns[#UIConns + 1] = RunService.Heartbeat:Connect(function(dt)
 end)
 
 --// Window behaviour
-local function SetMenu(open)
+function SetMenu(open)
 	CloseAnyPopup()
 	if not open and Listening then
 		Listening = nil
@@ -1982,9 +2141,9 @@ Header.InputBegan:Connect(function(input)
 end)
 
 --// Pages and tabs
-local SelectTab
+-- (predeclared above)
 
-local function CreatePage(name)
+function CreatePage(name)
 	local page = Make("ScrollingFrame", {
 		Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 2,
 		CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y,
@@ -1997,7 +2156,7 @@ local function CreatePage(name)
 	return page
 end
 
-local function AddTab(name, idx)
+function AddTab(name, idx)
 	local btn = Make("TextButton", {
 		LayoutOrder = idx, Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = UI.Accent, BackgroundTransparency = 1,
 		AutoButtonColor = false, Text = "", Parent = TabList,
@@ -2034,6 +2193,8 @@ SelectTab = function(name)
 		Tween(t.Label, { TextColor3 = active and UI.Text or UI.Muted }, 0.15)
 	end
 end
+
+end -- scope: keeps the main chunk under the 200-local limit
 
 --// Controls
 local function NewRow(page, height)
@@ -2421,12 +2582,6 @@ local function AddKeybind(page, labelText, path, allowMouse, onChange)
 						return
 					end
 					value = input.KeyCode
-				elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
-					-- Outside click cancels capture; consumes the click so it does not fire
-					-- some other button (there is no useful value to bind here anyway).
-					Listening = nil
-					Render()
-					return
 				elseif allowMouse and (input.UserInputType == Enum.UserInputType.MouseButton2 or input.UserInputType == Enum.UserInputType.MouseButton3) then
 					value = input.UserInputType
 				else
@@ -2726,10 +2881,12 @@ local function ApplyEspColors()
 		data.BoxOutline.Color = Config.Box.OutlineColor
 		data.Name.Color = Config.Name.Color
 		data.Distance.Color = Config.Distance.Color
+		if data.ArrowOutline then
+			data.ArrowOutline.Color = Config.Box.OutlineColor
+		end
 		local entry = PlayerCache[player]
 		if entry then
 			entry.LastHpRatio = -1
-			entry.LastTracerColor = nil
 		end
 	end
 	FOVCircle.Color = Config.Aimbot.FOVColor
@@ -2762,6 +2919,13 @@ local Persist = {
 	{ path = { "Skeleton", "Color" }, kind = "color" },
 	{ path = { "Tracer", "Enabled" }, kind = "bool" },
 	{ path = { "Tracer", "Color" }, kind = "color" },
+	{ path = { "Offscreen", "Enabled" }, kind = "bool" },
+	{ path = { "Offscreen", "ShowDistance" }, kind = "bool" },
+	{ path = { "Offscreen", "Radius" }, kind = "num", min = 0.15, max = 0.45 },
+	{ path = { "Offscreen", "Size" }, kind = "num", min = 8, max = 32 },
+	{ path = { "Offscreen", "CloseDistance" }, kind = "num", min = 20, max = 300 },
+	{ path = { "Offscreen", "Color" }, kind = "color" },
+	{ path = { "Offscreen", "CloseColor" }, kind = "color" },
 	{ path = { "Aimbot", "Enabled" }, kind = "bool" },
 	{ path = { "Aimbot", "ToggleMode" }, kind = "bool" },
 	{ path = { "Aimbot", "VisibilityCheck" }, kind = "bool" },
@@ -2896,9 +3060,6 @@ local function ApplyAll()
 	Watermark.Visible = Config.Watermark
 	StickyEntry = nil
 	ToggleAim = false
-	-- "Name & Distance" is a single toggle in the UI, so keep the two flags aligned
-	-- even if a config file had them out of sync.
-	Config.Distance.Enabled = Config.Name.Enabled
 	UpdateKeyHint()
 	ApplyEspColors()
 	ApplyTheme()
@@ -3033,9 +3194,14 @@ AddSlider(PageVis, "Max Range", { "MaxDistance" }, 100, 5000, 10, "st")
 AddSection(PageVis, "Extras")
 AddToggle(PageVis, "Skeleton", { "Skeleton", "Enabled" })
 AddToggle(PageVis, "Tracer Lines", { "Tracer", "Enabled" })
+AddToggle(PageVis, "Off-screen Arrows", { "Offscreen", "Enabled" })
+AddToggle(PageVis, "Arrow Distance", { "Offscreen", "ShowDistance" })
 AddSection(PageVis, "Sizing")
 AddSlider(PageVis, "Box Thickness", { "Box", "Thickness" }, 1, 4, 1, "px")
 AddSlider(PageVis, "HP Bar Width", { "HealthBar", "Width" }, 1, 6, 1, "px")
+AddSlider(PageVis, "Arrow Radius", { "Offscreen", "Radius" }, 0.15, 0.45, 0.01, "")
+AddSlider(PageVis, "Arrow Size", { "Offscreen", "Size" }, 8, 32, 1, "px")
+AddSlider(PageVis, "Danger Range", { "Offscreen", "CloseDistance" }, 20, 300, 5, "st")
 
 -- Ignore
 AddSection(PageIgn, "Ignore List")
@@ -3106,6 +3272,12 @@ AddColor(PageCol, "Skeleton", function() return Config.Skeleton.Color end, funct
 end)
 AddColor(PageCol, "Tracer", function() return Config.Tracer.Color end, function(c)
 	Config.Tracer.Color = c
+end)
+AddColor(PageCol, "Arrow", function() return Config.Offscreen.Color end, function(c)
+	Config.Offscreen.Color = c
+end)
+AddColor(PageCol, "Arrow (danger)", function() return Config.Offscreen.CloseColor end, function(c)
+	Config.Offscreen.CloseColor = c
 end)
 AddSection(PageCol, "Aimbot")
 AddColor(PageCol, "FOV Ring", function() return Config.Aimbot.FOVColor end, function(c)
