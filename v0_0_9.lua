@@ -1,4 +1,4 @@
---// Lunyx v0.0.9
+--// Lunyx v0.1.0
 -- 0.0.3: cache and lifetime fixes, skeleton + tracer ESP, header drag fix, stable config filename.
 -- 0.0.4: angular aim steering, max-turn-speed cap, smoothed velocity prediction, projectile
 --        lead solver, Auto aim bone, target priority modes, switch hysteresis, hold/toggle,
@@ -10,7 +10,7 @@
 -- 0.0.6: ESP no longer culls players whose projected box is under 4 px tall (that hidden everyone
 --        past a distance set by viewport height and FOV, ignoring the Max Range slider); only the
 --        slider now limits distance. Box width floor lowered so tiny far boxes keep their shape.
--- 0.0.7: Env.LunyxEspWhy() prints per player why the ESP is or is not drawn, plus the game streaming
+-- 0.0.7: _G.LunyxEspWhy() prints per player why the ESP is or is not drawn, plus the game streaming
 --        settings. Watermark moved below the Roblox top bar.
 -- 0.0.8: Hardening. One failing player no longer stops the ESP pass for everyone (per-player pcall,
 --        drawings hidden on error); player tracking is created transactionally (a failed Drawing
@@ -19,151 +19,64 @@
 --        ignores keys typed into a text box; menu close drops drag and slider state; config files
 --        are size-capped on read and verified by readback on save; re-execution runs the old
 --        cleanup before destroying the old GUI; the debug dump helper is type- and size-bounded.
--- 0.0.9: Executor portability. Everything is feature-detected, nothing is keyed on executor names:
---        GUI parent falls back gethui -> CoreGui -> PlayerGui; if Drawing is missing or fails a probe a
---        Frame-based renderer takes over (force it with getgenv().LunyxForceGuiRenderer = true before
---        executing); debug helpers and the cleanup hook live in getgenv() when it exists, else _G;
---        touch support (drag, sliders, on-screen MENU and AIM buttons, window scales to fit small
---        viewports); config falls back to an in-session store when file functions are missing or fail.
---        Hardening: waits for game load and LocalPlayer; per-frame hold-key read is pcall-guarded;
---        aimbot circuit breaker after repeated step errors; non-finite camera and health values are
---        rejected; player tracking callbacks are pcall-wrapped; keybind capture is pcall-wrapped;
---        stuck pointer/aim state is cleared on focus loss; root GUIs are re-parented if the game
---        removes them.
-
-print("[Lunyx] loading v0.0.9")
-
---// Environment
-local Env = (function()
-	if typeof(getgenv) == "function" then
-		local ok, env = pcall(getgenv)
-		if ok and typeof(env) == "table" then
-			return env
-		end
-	end
-	return _G
-end)()
+-- 0.1.0: ESP + aimbot pass. 360 off-screen arrows (camera-space direction, own range slider, ignore
+--        ESP wall check on purpose); visible/hidden box color; held-item text (generic Tool lookup);
+--        tracer origin option; skeleton no longer hides and re-shows every line each frame; Drawing
+--        Font lookup no longer aborts all ESP when Drawing.Fonts is missing; Triangle failure only
+--        disables arrows; opacity goes through one switch (DRAWING_OPAQUE_IS_ONE) because the old
+--        tracer/skeleton values (0.2 / 0.15) are nearly invisible under the common Drawing API
+--        (1 = opaque); Auto aim bone no longer falls back to an occluded part when wall check is on;
+--        sticky target now keeps priority after the switch cooldown instead of only during it.
 
 --// Services
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
 local TweenService = game:GetService("TweenService")
 local HttpService = game:GetService("HttpService")
 
--- Luau caps a chunk at 200 locals, so new shared state lives in this one table.
-local Aux = {
-	Unloaded = false,
-	AimHeld = false,
-	AimInput = nil,
-	TripHook = nil,
-	Fail = 0,
-	Pointer = nil,
-	Bar = nil,
-	GuiParents = {},
-	TouchOnly = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled,
-	Renderer = "Drawing",
-	Font = 2,
-}
-
-local LocalPlayer
-do
-	local function WaitUntil(cond, timeout)
-		local t0 = os.clock()
-		while not cond() and (os.clock() - t0) < timeout do
-			task.wait(0.1)
-		end
-		return cond()
-	end
-	WaitUntil(function()
-		return game:IsLoaded()
-	end, 15)
-	WaitUntil(function()
-		return Players.LocalPlayer ~= nil
-	end, 15)
-	LocalPlayer = Players.LocalPlayer
-end
-if not LocalPlayer then
-	warn("[Lunyx] LocalPlayer not available; nothing was created")
-	return
-end
-
+local LocalPlayer = Players.LocalPlayer
 local Camera = workspace.CurrentCamera
 
-local VERSION = "0.0.9"
+--// Clean Re-Execution
+local UIParent = (gethui and gethui()) or CoreGui
+if typeof(_G.LunyxCombatESP_Cleanup) == "function" then
+	pcall(_G.LunyxCombatESP_Cleanup)
+	_G.LunyxCombatESP_Cleanup = nil
+end
+
+for _, parent in ipairs({ UIParent, CoreGui }) do
+	local ok, old = pcall(function()
+		return parent:FindFirstChild("LunyxESP_UI")
+	end)
+	if ok and old then
+		pcall(function()
+			old:Destroy()
+		end)
+	end
+end
 
 local hasMouseRel = (typeof(mousemoverel) == "function")
 
---// GUI roots: gethui, then CoreGui, then PlayerGui; first one that accepts the parent wins
-do
-	local GUI_NAMES = { "LunyxESP_UI", "LunyxESP_Draw" }
-
-	local function RootCandidates()
-		local list = {}
-		if typeof(gethui) == "function" then
-			local ok, hui = pcall(gethui)
-			if ok and typeof(hui) == "Instance" then
-				list[#list + 1] = { hui, "gethui" }
-			end
-		end
-		local okCore, core = pcall(game.GetService, game, "CoreGui")
-		if okCore and typeof(core) == "Instance" then
-			list[#list + 1] = { core, "CoreGui" }
-		end
-		local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-		if playerGui then
-			list[#list + 1] = { playerGui, "PlayerGui" }
-		end
-		return list
-	end
-
-	-- Clean re-execution (also clears instances left by older versions that used _G)
-	for _, holder in ipairs({ Env, _G }) do
-		if typeof(holder.LunyxCombatESP_Cleanup) == "function" then
-			pcall(holder.LunyxCombatESP_Cleanup)
-			holder.LunyxCombatESP_Cleanup = nil
-		end
-	end
-	for _, root in ipairs(RootCandidates()) do
-		pcall(function()
-			for _, child in ipairs(root[1]:GetChildren()) do
-				if table.find(GUI_NAMES, child.Name) then
-					child:Destroy()
-				end
-			end
-		end)
-	end
-
-	function Aux.CreateGui(name, displayOrder)
-		for _, root in ipairs(RootCandidates()) do
-			local ok, gui = pcall(function()
-				local g = Instance.new("ScreenGui")
-				g.Name = name
-				g.ResetOnSpawn = false
-				g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-				g.DisplayOrder = displayOrder
-				g.IgnoreGuiInset = true
-				g.Parent = root[1]
-				if g.Parent == nil then
-					g:Destroy()
-					error("parent rejected", 0)
-				end
-				return g
-			end)
-			if ok and gui then
-				Aux.GuiParents[gui] = root
-				return gui
-			end
-		end
-		return nil
-	end
-
-	Aux.Gui = Aux.CreateGui("LunyxESP_UI", 9999999)
-end
-if not Aux.Gui then
-	warn("[Lunyx] no usable GUI parent (gethui, CoreGui and PlayerGui all failed); nothing was created")
+if not (Drawing and Drawing.new) then
+	warn("[Lunyx] Drawing library not available in this executor; nothing was created")
 	return
 end
+
+local VERSION = "0.1.0"
+
+-- Drawing opacity. The common Drawing API (Synapse-style) treats Transparency 1 as opaque and 0 as
+-- invisible, the opposite of Roblox GUI. ASSUMPTION, not verified on your executor: if tracer, skeleton
+-- or arrows look washed out or inverted, set this to false.
+local DRAWING_OPAQUE_IS_ONE = true
+local function Alpha(opacity)
+	if DRAWING_OPAQUE_IS_ONE then
+		return opacity
+	end
+	return 1 - opacity
+end
+local ESP_FONT = Drawing.Fonts and Drawing.Fonts.Plex -- nil leaves the executor's default font
 
 --// Lifetime
 local Cleanups = {}
@@ -173,7 +86,6 @@ local function OnUnload(fn)
 end
 
 local function Unload()
-	Aux.Unloaded = true
 	local pending = Cleanups
 	Cleanups = {}
 	for i = #pending, 1, -1 do
@@ -182,11 +94,11 @@ local function Unload()
 			warn("[Lunyx] cleanup step failed: " .. tostring(err))
 		end
 	end
-	if Env.LunyxCombatESP_Cleanup == Unload then
-		Env.LunyxCombatESP_Cleanup = nil
+	if _G.LunyxCombatESP_Cleanup == Unload then
+		_G.LunyxCombatESP_Cleanup = nil
 	end
 end
-Env.LunyxCombatESP_Cleanup = Unload
+_G.LunyxCombatESP_Cleanup = Unload
 
 --// Configuration
 local Config = {
@@ -197,7 +109,6 @@ local Config = {
 	MaxDistance = 1200,
 	ESPInterval = 0,
 	ToggleKey = Enum.KeyCode.RightShift,
-	TouchButtons = Aux.TouchOnly,
 
 	Box = {
 		Enabled = true,
@@ -205,6 +116,8 @@ local Config = {
 		OutlineColor = Color3.fromRGB(8, 10, 14),
 		Thickness = 1,
 		WidthRatio = 0.56,
+		VisColors = false,
+		VisibleColor = Color3.fromRGB(90, 235, 130),
 	},
 	HealthBar = {
 		Enabled = true,
@@ -234,6 +147,19 @@ local Config = {
 		Enabled = false,
 		Color = Color3.fromRGB(115, 175, 255),
 		Thickness = 1.5,
+		Origin = "Bottom",
+	},
+	Arrows = {
+		Enabled = true,
+		Color = Color3.fromRGB(255, 90, 90),
+		Radius = 0.62,
+		Size = 16,
+		MaxDistance = 400,
+	},
+	Item = {
+		Enabled = false,
+		Color = Color3.fromRGB(255, 214, 120),
+		Size = 12,
 	},
 
 	Aimbot = {
@@ -241,7 +167,7 @@ local Config = {
 		HoldKey = Enum.UserInputType.MouseButton2,
 		ToggleMode = false,
 		AimPart = "Head",
-		SteerMode = (hasMouseRel and not Aux.TouchOnly) and "MouseRel" or "CFrame",
+		SteerMode = hasMouseRel and "MouseRel" or "CFrame",
 		Priority = "Crosshair",
 		MaxRange = 1200,
 		FOV = 180,
@@ -298,17 +224,17 @@ local function ReadHealth(entry)
 		return hum.Health, hum.MaxHealth
 	end
 
-	if typeof(hp) ~= "number" or hp ~= hp or hp == math.huge or hp == -math.huge then
+	if typeof(hp) ~= "number" or hp ~= hp then
 		return nil
 	end
-	if typeof(maxHp) ~= "number" or maxHp ~= maxHp or maxHp == math.huge or maxHp <= 0 then
+	if typeof(maxHp) ~= "number" or maxHp <= 0 then
 		entry.PeakHp = math.max(entry.PeakHp or 0, hp)
 		maxHp = math.max(entry.PeakHp, 1)
 	end
 	return hp, maxHp
 end
 
-Env.LunyxDumpCharacter = function(playerName)
+_G.LunyxDumpCharacter = function(playerName)
 	if not playerName then
 		for _, p in ipairs(Players:GetPlayers()) do
 			print("player", p.Name)
@@ -361,7 +287,7 @@ Env.LunyxDumpCharacter = function(playerName)
 end
 
 OnUnload(function()
-	Env.LunyxDumpCharacter = nil
+	_G.LunyxDumpCharacter = nil
 end)
 
 --// Shared Raycast Filter
@@ -485,6 +411,7 @@ local R6_BONES = {
 local BONE_NAMES = {}
 for _, list in ipairs({ R15_BONES, R6_BONES }) do
 	for _, pair in ipairs(list) do
+		pair[3] = pair[1] .. "|" .. pair[2]
 		BONE_NAMES[pair[1]] = true
 		BONE_NAMES[pair[2]] = true
 	end
@@ -569,6 +496,9 @@ local function BindCharacter(player, entry, character)
 	entry.LastFillH = -1
 	entry.LastStuds = -1
 	entry.PeakHp = nil
+	entry.ItemTime = 0
+	entry.ItemName = nil
+	entry.BoxColorApplied = nil
 	entry.CurrentAimPartName = nil
 	entry.CurrentAimPart = nil
 	entry.CurrentAimPartIsFallback = false
@@ -614,251 +544,20 @@ local function BindCharacter(player, entry, character)
 	end))
 end
 
---// Renderer: native Drawing when it passes a probe, Frame-based fallback otherwise
-do
-do
-	local okFont, font = pcall(function()
-		return Drawing.Fonts.Plex
-	end)
-	if okFont and typeof(font) == "number" then
-		Aux.Font = font
-	end
-end
-
-local WHITE3 = Color3.new(1, 1, 1)
-local PROBE_PROPS = {
-	Circle = { Visible = false, Color = WHITE3, Transparency = 1, Thickness = 1 },
-	Square = { Visible = false, Color = WHITE3, Transparency = 1, Thickness = 1 },
-	Line = { Visible = false, Color = WHITE3, Transparency = 1, Thickness = 1 },
-	Text = { Visible = false, Color = WHITE3, Transparency = 1, Size = 13 },
-}
-
-local function ProbeDrawing()
-	local okNew, newFn = pcall(function()
-		return Drawing.new
-	end)
-	if not okNew or typeof(newFn) ~= "function" then
-		return false, "Drawing.new missing"
-	end
-	for class, props in pairs(PROBE_PROPS) do
-		local okMake, obj = pcall(newFn, class)
-		if not okMake or obj == nil then
-			return false, "Drawing.new(" .. class .. ") failed"
-		end
-		local okSet = pcall(function()
-			for k, v in pairs(props) do
-				obj[k] = v
-			end
-		end)
-		pcall(function()
-			obj:Remove()
-		end)
-	end
-	return true
-end
-
-local GUI_FONTS = {
-	[0] = Enum.Font.SourceSans,
-	[1] = Enum.Font.Arial,
-	[2] = Enum.Font.Code,
-	[3] = Enum.Font.RobotoMono,
-}
-
--- Mirrors the Drawing semantics this script relies on, including Transparency where 1 is opaque.
-local function BuildGuiRenderer()
-	local gui = Aux.CreateGui("LunyxESP_Draw", 9999998)
-	if not gui then
-		warn("[Lunyx] no GUI parent for the fallback renderer; ESP drawing is disabled")
-		return function()
-			return setmetatable({ Visible = false }, {
-				__index = function(_, k)
-					if k == "Remove" or k == "Destroy" then
-						return function() end
-					end
-					return nil
-				end,
-			})
-		end, "none"
-	end
-	OnUnload(function()
-		gui:Destroy()
-	end)
-
-	local dirty = {}
-
-	local function Flush()
-		for proxy, refresh in pairs(dirty) do
-			dirty[proxy] = nil
-			pcall(refresh)
-		end
-	end
-	pcall(RunService.UnbindFromRenderStep, RunService, "LunyxGuiFlush")
-	RunService:BindToRenderStep("LunyxGuiFlush", Enum.RenderPriority.Camera.Value + 2, Flush)
-	OnUnload(function()
-		RunService:UnbindFromRenderStep("LunyxGuiFlush")
-	end)
-
-	local function Build(class)
-		local state = {
-			Visible = false,
-			Color = WHITE3,
-			Transparency = 1,
-			Thickness = 1,
-			Filled = false,
-			Position = Vector2.new(),
-			Size = (class == "Text") and 14 or Vector2.new(),
-			From = Vector2.new(),
-			To = Vector2.new(),
-			Radius = 0,
-			NumSides = 32,
-			Text = "",
-			Center = false,
-			Outline = false,
-			OutlineColor = Color3.new(),
-			Font = Aux.Font,
-		}
-
-		local inst, stroke
-		if class == "Text" then
-			inst = Instance.new("TextLabel")
-			inst.BackgroundTransparency = 1
-			inst.AutomaticSize = Enum.AutomaticSize.XY
-			inst.TextXAlignment = Enum.TextXAlignment.Left
-			inst.TextYAlignment = Enum.TextYAlignment.Top
-			inst.TextWrapped = false
-			inst.RichText = false
-		else
-			inst = Instance.new("Frame")
-			inst.BorderSizePixel = 0
-			if class == "Line" or class == "Circle" then
-				inst.AnchorPoint = Vector2.new(0.5, 0.5)
-			end
-			if class == "Circle" then
-				local corner = Instance.new("UICorner")
-				corner.CornerRadius = UDim.new(0.5, 0)
-				corner.Parent = inst
-			end
-			if class == "Square" or class == "Circle" then
-				stroke = Instance.new("UIStroke")
-				stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-				stroke.Parent = inst
-			end
-		end
-		inst.Visible = false
-		inst.Parent = gui
-
-		local function Refresh()
-			local opacity = math.clamp(state.Transparency, 0, 1)
-			inst.Visible = state.Visible
-			if not state.Visible then
-				return
-			end
-			if class == "Text" then
-				inst.Text = state.Text
-				inst.TextSize = state.Size
-				inst.Font = GUI_FONTS[state.Font] or Enum.Font.Code
-				inst.TextColor3 = state.Color
-				inst.TextTransparency = 1 - opacity
-				inst.TextStrokeColor3 = state.OutlineColor
-				inst.TextStrokeTransparency = state.Outline and (1 - opacity) or 1
-				inst.AnchorPoint = state.Center and Vector2.new(0.5, 0) or Vector2.new(0, 0)
-				inst.Position = UDim2.fromOffset(state.Position.X, state.Position.Y)
-			elseif class == "Line" then
-				local d = state.To - state.From
-				local len = d.Magnitude
-				if len ~= len or len == math.huge then
-					inst.Visible = false
-					return
-				end
-				local mid = (state.From + state.To) * 0.5
-				inst.Position = UDim2.fromOffset(mid.X, mid.Y)
-				inst.Size = UDim2.fromOffset(len, math.max(state.Thickness, 1))
-				inst.Rotation = math.deg(math.atan2(d.Y, d.X))
-				inst.BackgroundColor3 = state.Color
-				inst.BackgroundTransparency = 1 - opacity
-			else
-				if class == "Square" then
-					inst.Position = UDim2.fromOffset(state.Position.X, state.Position.Y)
-					inst.Size = UDim2.fromOffset(state.Size.X, state.Size.Y)
-				else
-					local r = math.max(state.Radius, 0)
-					inst.Position = UDim2.fromOffset(state.Position.X, state.Position.Y)
-					inst.Size = UDim2.fromOffset(r * 2, r * 2)
-				end
-				if state.Filled then
-					stroke.Enabled = false
-					inst.BackgroundColor3 = state.Color
-					inst.BackgroundTransparency = 1 - opacity
-				else
-					inst.BackgroundTransparency = 1
-					stroke.Enabled = true
-					stroke.Color = state.Color
-					stroke.Thickness = math.max(state.Thickness, 1)
-					stroke.Transparency = 1 - opacity
-				end
-			end
-		end
-
-		local removed = false
-		local proxy
-		local function Remove()
-			removed = true
-			dirty[proxy] = nil
-			pcall(function()
-				inst:Destroy()
-			end)
-		end
-		proxy = setmetatable({}, {
-			__index = function(_, k)
-				if k == "Remove" or k == "Destroy" then
-					return Remove
-				end
-				return state[k]
-			end,
-			__newindex = function(_, k, v)
-				if removed or state[k] == v then
-					return
-				end
-				state[k] = v
-				dirty[proxy] = Refresh
-			end,
-		})
-		return proxy
-	end
-
-	return Build, "GUI"
-end
-
-do
-	local okProbe, why = ProbeDrawing()
-	if okProbe and Env.LunyxForceGuiRenderer ~= true then
-		Aux.Draw = function(class)
-			return Drawing.new(class)
-		end
-	else
-		if not okProbe then
-			warn("[Lunyx] Drawing library unusable (" .. tostring(why) .. "); using the GUI renderer")
-		end
-		Aux.Draw, Aux.Renderer = BuildGuiRenderer()
-	end
-end
-
-end
-
 --// Drawing Pool
-local FOVCircle = Aux.Draw("Circle")
+local FOVCircle = Drawing.new("Circle")
 FOVCircle.Thickness = 1.5
 FOVCircle.NumSides = 32
 FOVCircle.Filled = false
 FOVCircle.Color = Color3.fromRGB(115, 175, 255)
-FOVCircle.Transparency = 0.65
+FOVCircle.Transparency = Alpha(0.65)
 FOVCircle.Visible = false
 OnUnload(function()
 	FOVCircle:Remove()
 end)
 
 local function NewDrawing(class, props)
-	local obj = Aux.Draw(class)
+	local obj = Drawing.new(class)
 	local ok, err = pcall(function()
 		for k, v in pairs(props) do
 			obj[k] = v
@@ -872,6 +571,8 @@ local function NewDrawing(class, props)
 	end
 	return obj
 end
+
+local ArrowWarned = false
 
 local function BuildEspDrawings(player)
 	local made = {}
@@ -910,7 +611,7 @@ local function BuildEspDrawings(player)
 				Center = true,
 				Outline = true,
 				OutlineColor = Color3.fromRGB(8, 10, 14),
-				Font = Aux.Font,
+				Font = ESP_FONT,
 				Size = Config.Name.Size,
 				Color = Config.Name.Color,
 				Text = Config.Name.UseDisplayName and player.DisplayName or player.Name,
@@ -920,7 +621,7 @@ local function BuildEspDrawings(player)
 				Center = true,
 				Outline = true,
 				OutlineColor = Color3.fromRGB(8, 10, 14),
-				Font = Aux.Font,
+				Font = ESP_FONT,
 				Size = Config.Distance.Size,
 				Color = Config.Distance.Color,
 				Visible = false,
@@ -928,7 +629,16 @@ local function BuildEspDrawings(player)
 			Tracer = mk("Line", {
 				Thickness = Config.Tracer.Thickness,
 				Color = Config.Tracer.Color,
-				Transparency = 0.2,
+				Transparency = Alpha(0.8),
+				Visible = false,
+			}),
+			Item = mk("Text", {
+				Center = true,
+				Outline = true,
+				OutlineColor = Color3.fromRGB(8, 10, 14),
+				Font = ESP_FONT,
+				Size = Config.Item.Size,
+				Color = Config.Item.Color,
 				Visible = false,
 			}),
 			Bones = {},
@@ -942,6 +652,19 @@ local function BuildEspDrawings(player)
 		end
 		warn("[Lunyx] could not create ESP drawings for " .. tostring(player) .. ": " .. tostring(data))
 		return nil
+	end
+	local arrowOk, arrow = pcall(NewDrawing, "Triangle", {
+		Filled = true,
+		Thickness = 1,
+		Color = Config.Arrows.Color,
+		Transparency = Alpha(0.9),
+		Visible = false,
+	})
+	if arrowOk then
+		data.Arrow = arrow
+	elseif not ArrowWarned then
+		ArrowWarned = true
+		warn("[Lunyx] Triangle drawing unavailable, off-screen arrows disabled: " .. tostring(arrow))
 	end
 	return data
 end
@@ -969,6 +692,8 @@ local function CreatePlayerTracking(player)
 		LastHpRatio = -1,
 		LastFillH = -1,
 		LastStuds = -1,
+		ItemTime = 0,
+		ItemName = nil,
 		LastX = -1,
 		LastY = -1,
 		LastW = -1,
@@ -1018,18 +743,27 @@ local function CreatePlayerTracking(player)
 	ESPCache[player] = data
 end
 
-local function HideESP(data)
+local function HideEspBody(data)
 	if data.BoxOutline.Visible then data.BoxOutline.Visible = false end
 	if data.Box.Visible then data.Box.Visible = false end
 	if data.HealthOutline.Visible then data.HealthOutline.Visible = false end
 	if data.HealthFill.Visible then data.HealthFill.Visible = false end
 	if data.Name.Visible then data.Name.Visible = false end
 	if data.Distance.Visible then data.Distance.Visible = false end
+	if data.Item.Visible then data.Item.Visible = false end
 	if data.Tracer.Visible then data.Tracer.Visible = false end
 	for _, line in pairs(data.Bones) do
 		if line.Visible then
 			line.Visible = false
 		end
+	end
+end
+
+local function HideESP(data)
+	HideEspBody(data)
+	local arrow = data.Arrow
+	if arrow and arrow.Visible then
+		arrow.Visible = false
 	end
 end
 
@@ -1186,6 +920,7 @@ local function PickAutoPart(entry, cam, camPos, centerX, centerY, now)
 		table.sort(list, function(a, b) return a.score < b.score end)
 		chosen = list[1].part
 		if Config.Aimbot.VisibilityCheck then
+			chosen = nil
 			for _, item in ipairs(list) do
 				if HasLineOfSight(camPos, item.part.Position, char) then
 					chosen = item.part
@@ -1223,7 +958,7 @@ local function IsAimVisible(entry, originPos, targetPos, now)
 end
 
 local function IsEspVisible(entry, originPos, targetPos, now)
-	if not Config.WallCheck then
+	if not (Config.WallCheck or Config.Box.VisColors) then
 		return true
 	end
 	if (now - entry.LastEspVisTime) < Config.EspVisInterval then
@@ -1408,6 +1143,8 @@ local function ScoreTarget(entry, pxDistSq, distSq, fov)
 	return pxDistSq
 end
 
+local STICKY_SCORE_FACTOR = 0.85
+
 local function GetBestTarget(cam, camCF, camPos, centerX, centerY, now)
 	local fov = Config.Aimbot.FOV
 	local stickyScale = math.max(Config.Aimbot.StickyScale, 1.0)
@@ -1426,9 +1163,13 @@ local function GetBestTarget(cam, camCF, camPos, centerX, centerY, now)
 	local fovSq = fov * fov
 
 	for _, entry in pairs(PlayerCache) do
-		local pos, yaw, pitch, pxSq, distSq = EvaluateAimEntry(entry, cam, camCF, camPos, centerX, centerY, fovSq, maxRangeSq, now)
+		local isSticky = (entry == StickyEntry)
+		local pos, yaw, pitch, pxSq, distSq = EvaluateAimEntry(entry, cam, camCF, camPos, centerX, centerY, isSticky and stickySq or fovSq, maxRangeSq, now)
 		if pos then
 			local score = ScoreTarget(entry, pxSq, distSq, fov)
+			if isSticky then
+				score *= STICKY_SCORE_FACTOR -- uncalibrated: mild preference for the current target
+			end
 			if score < bestScore then
 				bestScore = score
 				bestEntry = entry
@@ -1549,35 +1290,45 @@ local function StepAimbot(cam, camCF, camPos, dt, now)
 end
 
 --// Skeleton pass
+local function HideBones(data)
+	for _, line in pairs(data.Bones) do
+		if line.Visible then
+			line.Visible = false
+		end
+	end
+end
+
 local function UpdateBones(entry, data)
 	local list = (entry.RigType == Enum.HumanoidRigType.R15 and R15_BONES)
 		or (entry.RigType == Enum.HumanoidRigType.R6 and R6_BONES)
 		or nil
-	if not list or not entry.BoneParts then
-		for _, line in pairs(data.Bones) do
-			if line.Visible then line.Visible = false end
-		end
+	local parts = entry.BoneParts
+	if not list or not parts then
+		HideBones(data)
 		return
 	end
 
-	local color = Config.Skeleton.Color
-	for _, line in pairs(data.Bones) do
-		if line.Visible then line.Visible = false end
+	local stamps = entry.BoneStamp
+	if not stamps then
+		stamps = {}
+		entry.BoneStamp = stamps
 	end
 
+	local color = Config.Skeleton.Color
+	local thickness = Config.Skeleton.Thickness
 	for _, pair in ipairs(list) do
-		local a = entry.BoneParts[pair[1]]
-		local b = entry.BoneParts[pair[2]]
+		local a = parts[pair[1]]
+		local b = parts[pair[2]]
 		if a and b and a.Parent and b.Parent then
 			local pa = Camera:WorldToViewportPoint(a.Position)
 			local pb = Camera:WorldToViewportPoint(b.Position)
 			if pa.Z > 0 and pb.Z > 0 then
-				local key = pair[1] .. "|" .. pair[2]
+				local key = pair[3]
 				local line = data.Bones[key]
 				if not line then
 					line = NewDrawing("Line", {
-						Thickness = Config.Skeleton.Thickness,
-						Transparency = 0.15,
+						Thickness = thickness,
+						Transparency = Alpha(0.9),
 						Color = color,
 						Visible = false,
 					})
@@ -1585,9 +1336,24 @@ local function UpdateBones(entry, data)
 				end
 				line.From = Vector2.new(pa.X, pa.Y)
 				line.To = Vector2.new(pb.X, pb.Y)
-				line.Color = color
-				line.Visible = true
+				if line.Color ~= color then
+					line.Color = color
+				end
+				if line.Thickness ~= thickness then
+					line.Thickness = thickness
+				end
+				if not line.Visible then
+					line.Visible = true
+				end
+				stamps[key] = FrameToken
 			end
+		end
+	end
+
+	-- hide only the bones that were not drawn this frame (no hide/show churn on the rest)
+	for key, line in pairs(data.Bones) do
+		if stamps[key] ~= FrameToken and line.Visible then
+			line.Visible = false
 		end
 	end
 end
@@ -1596,7 +1362,60 @@ end
 local lastESPUpdate = 0
 local lastAimWarn = 0
 
-local function DrawPlayerEsp(player, entry, data, now, camPos, maxRangeSq, showBox, showHp, showName, showDist, showTracer, showSkeleton)
+local RenderCamCF = CFrame.new()
+
+local function HideArrow(data)
+	local arrow = data.Arrow
+	if arrow and arrow.Visible then
+		arrow.Visible = false
+	end
+end
+
+-- Off-screen indicator. Direction is taken in camera space (right, forward), so a target directly
+-- behind the camera points straight down and a target to the left points left. Only horizontal
+-- camera-space components are used; height does not move the arrow.
+local ARROW_MIN_DIR = 1e-4
+
+local function UpdateArrow(data, rootPos, distSq, rangeSq, onScreen)
+	local arrow = data.Arrow
+	if not arrow then
+		return
+	end
+	if onScreen or distSq > rangeSq then
+		HideArrow(data)
+		return
+	end
+
+	local rel = RenderCamCF:PointToObjectSpace(rootPos)
+	local dx, dy = rel.X, rel.Z -- camera -Z is forward, which is screen up (negative Y)
+	local mag = math.sqrt(dx * dx + dy * dy)
+	if mag ~= mag or mag == math.huge or mag < ARROW_MIN_DIR then
+		HideArrow(data)
+		return
+	end
+
+	local ux, uy = dx / mag, dy / mag
+	local vp = Camera.ViewportSize
+	local cx, cy = vp.X * 0.5, vp.Y * 0.5
+	local radius = math.min(cx, cy) * Config.Arrows.Radius
+	local size = Config.Arrows.Size
+	local bx, by = cx + ux * radius, cy + uy * radius
+	local px, py = -uy, ux
+	local tail = size * 0.4
+	local wing = size * 0.6
+
+	arrow.PointA = Vector2.new(bx + ux * size, by + uy * size)
+	arrow.PointB = Vector2.new(bx - ux * tail + px * wing, by - uy * tail + py * wing)
+	arrow.PointC = Vector2.new(bx - ux * tail - px * wing, by - uy * tail - py * wing)
+
+	local closeness = 1 - math.clamp(math.sqrt(distSq) / math.max(Config.Arrows.MaxDistance, 1), 0, 1)
+	arrow.Transparency = Alpha(0.45 + 0.5 * closeness)
+	if not arrow.Visible then
+		arrow.Visible = true
+	end
+end
+
+local function DrawPlayerEsp(player, entry, data, now, camPos, maxRangeSq, arrowRangeSq, showBox, showHp, showName, showDist, showTracer, showSkeleton, showArrow, showItem)
 	if not Config.Enabled or (Config.Ignore.ESP and IsIgnored(player)) or not IsEntryValid(entry, player, true) then
 		HideESP(data)
 		return
@@ -1610,22 +1429,36 @@ local function DrawPlayerEsp(player, entry, data, now, camPos, maxRangeSq, showB
 	local rootPos = entry.RootPart.Position
 	local delta = rootPos - camPos
 	local distSq = delta.X * delta.X + delta.Y * delta.Y + delta.Z * delta.Z
+
+	-- Arrows ignore ESP Wall Check and ESP Max Range on purpose: they exist to warn about players
+	-- you cannot see. They have their own range slider.
+	if showArrow and data.Arrow then
+		local sp = Camera:WorldToViewportPoint(rootPos)
+		local vp = Camera.ViewportSize
+		local onScreen = sp.Z > 0 and sp.X >= 0 and sp.X <= vp.X and sp.Y >= 0 and sp.Y <= vp.Y
+		UpdateArrow(data, rootPos, distSq, arrowRangeSq, onScreen)
+	else
+		HideArrow(data)
+	end
+
 	if distSq > maxRangeSq then
-		HideESP(data)
+		HideEspBody(data)
 		return
 	end
 
-	if Config.WallCheck then
+	local visible = true
+	if Config.WallCheck or Config.Box.VisColors then
 		local checkPart = (entry.Head and entry.Head.Parent) and entry.Head or entry.RootPart
-		if not IsEspVisible(entry, camPos, checkPart.Position, now) then
-			HideESP(data)
+		visible = IsEspVisible(entry, camPos, checkPart.Position, now)
+		if Config.WallCheck and not visible then
+			HideEspBody(data)
 			return
 		end
 	end
 
 	local x, y, w, h = GetBoundingBox(entry)
 	if not x then
-		HideESP(data)
+		HideEspBody(data)
 		return
 	end
 
@@ -1642,6 +1475,11 @@ local function DrawPlayerEsp(player, entry, data, now, camPos, maxRangeSq, showB
 		end
 		if data.BoxOutline.Thickness ~= thick + 2 then
 			data.BoxOutline.Thickness = thick + 2
+		end
+		local boxColor = (Config.Box.VisColors and visible) and Config.Box.VisibleColor or Config.Box.Color
+		if entry.BoxColorApplied ~= boxColor then
+			entry.BoxColorApplied = boxColor
+			data.Box.Color = boxColor
 		end
 		if geomChanged or not data.Box.Visible then
 			data.BoxOutline.Position = Vector2.new(x, y)
@@ -1720,12 +1558,44 @@ local function DrawPlayerEsp(player, entry, data, now, camPos, maxRangeSq, showB
 		data.Distance.Visible = false
 	end
 
+	-- Held item: generic Roblox Tool child of the character. Whether Apocalypse Rising 2 equips weapons
+	-- as Tool instances is not confirmed; if it does not, this stays blank.
+	local itemName = nil
+	if showItem then
+		if (now - entry.ItemTime) >= 0.25 then
+			entry.ItemTime = now
+			local tool = entry.Character and entry.Character:FindFirstChildOfClass("Tool")
+			entry.ItemName = tool and string.sub(tool.Name, 1, 24) or nil
+		end
+		itemName = entry.ItemName
+	end
+	if itemName then
+		if data.Item.Text ~= itemName then
+			data.Item.Text = itemName
+		end
+		if geomChanged or not data.Item.Visible or entry.ItemUnderDist ~= showDist then
+			entry.ItemUnderDist = showDist
+			local itemY = y + h + 3 + (showDist and (Config.Distance.Size + 1) or 0)
+			data.Item.Position = Vector2.new(midX, itemY)
+		end
+		if not data.Item.Visible then
+			data.Item.Visible = true
+		end
+	else
+		data.Item.Visible = false
+	end
+
 	if showTracer then
 		local vp = Camera.ViewportSize
-		data.Tracer.From = Vector2.new(vp.X * 0.5, vp.Y)
+		local originY = vp.Y
+		if Config.Tracer.Origin == "Center" then
+			originY = vp.Y * 0.5
+		elseif Config.Tracer.Origin == "Top" then
+			originY = 0
+		end
+		data.Tracer.From = Vector2.new(vp.X * 0.5, originY)
 		data.Tracer.To = Vector2.new(midX, y + h)
 		data.Tracer.Color = Config.Tracer.Color
-		data.Tracer.Transparency = 0.2
 		data.Tracer.Visible = true
 	else
 		data.Tracer.Visible = false
@@ -1734,9 +1604,7 @@ local function DrawPlayerEsp(player, entry, data, now, camPos, maxRangeSq, showB
 	if showSkeleton then
 		UpdateBones(entry, data)
 	else
-		for _, line in pairs(data.Bones) do
-			if line.Visible then line.Visible = false end
-		end
+		HideBones(data)
 	end
 end
 
@@ -1750,22 +1618,18 @@ local function OnRender(dt)
 	local now = os.clock()
 
 	local holdKey = Config.Aimbot.HoldKey
-	local keyDown = false
-	local okKey, down = pcall(function()
-		if typeof(holdKey) == "EnumItem" and holdKey.EnumType == Enum.KeyCode then
-			return UserInputService:IsKeyDown(holdKey)
-		end
-		return UserInputService:IsMouseButtonPressed(holdKey)
-	end)
-	if okKey and down then
-		keyDown = true
+	local keyDown
+	if typeof(holdKey) == "EnumItem" and holdKey.EnumType == Enum.KeyCode then
+		keyDown = UserInputService:IsKeyDown(holdKey)
+	else
+		keyDown = UserInputService:IsMouseButtonPressed(holdKey)
 	end
 
 	local canAim = WindowFocused and not UserInputService:GetFocusedTextBox()
 	if Config.Aimbot.ToggleMode then
 		AimHolding = ToggleAim and canAim
 	else
-		AimHolding = (keyDown or Aux.AimHeld) and canAim
+		AimHolding = keyDown and canAim
 	end
 	if not AimHolding then
 		MouseRemX, MouseRemY = 0, 0
@@ -1773,25 +1637,11 @@ local function OnRender(dt)
 
 	local camCF = Camera.CFrame
 	local camPos = camCF.Position
-	if camPos ~= camPos then
-		return
-	end
+	RenderCamCF = camCF
 
 	local aimOk, aimErr = pcall(StepAimbot, Camera, camCF, camPos, dt, now)
-	if aimOk then
-		Aux.Fail = 0
-	else
+	if not aimOk then
 		MouseRemX, MouseRemY = 0, 0
-		Aux.Fail += 1
-		if Aux.Fail >= 30 then
-			Aux.Fail = 0
-			Config.Aimbot.Enabled = false
-			AimHolding = false
-			warn("[Lunyx] aimbot disabled after repeated errors; last error: " .. tostring(aimErr))
-			if Aux.TripHook then
-				pcall(Aux.TripHook)
-			end
-		end
 	end
 	if not aimOk and (now - lastAimWarn) > 5 then
 		lastAimWarn = now
@@ -1810,11 +1660,14 @@ local function OnRender(dt)
 	local showDist = Config.Enabled and Config.Distance.Enabled
 	local showTracer = Config.Enabled and Config.Tracer.Enabled
 	local showSkeleton = Config.Enabled and Config.Skeleton.Enabled
+	local showArrow = Config.Enabled and Config.Arrows.Enabled
+	local showItem = Config.Enabled and Config.Item.Enabled
+	local arrowRangeSq = Config.Arrows.MaxDistance * Config.Arrows.MaxDistance
 
 	for player, entry in pairs(PlayerCache) do
 		local data = ESPCache[player]
 		if data then
-			local okDraw, errDraw = pcall(DrawPlayerEsp, player, entry, data, now, camPos, maxRangeSq, showBox, showHp, showName, showDist, showTracer, showSkeleton)
+			local okDraw, errDraw = pcall(DrawPlayerEsp, player, entry, data, now, camPos, maxRangeSq, arrowRangeSq, showBox, showHp, showName, showDist, showTracer, showSkeleton, showArrow, showItem)
 			if not okDraw then
 				pcall(HideESP, data)
 				if (now - (entry.ErrWarnAt or 0)) > 5 then
@@ -1826,7 +1679,7 @@ local function OnRender(dt)
 	end
 end
 
-Env.LunyxEspWhy = function()
+_G.LunyxEspWhy = function()
 	local cam = workspace.CurrentCamera
 	if not cam then
 		warn("[Lunyx] no camera")
@@ -1838,6 +1691,8 @@ Env.LunyxEspWhy = function()
 	print(("[Lunyx] StreamingEnabled=%s TargetRadius=%s MinRadius=%s | slider MaxDistance=%s | viewport=%s FOV=%s"):format(
 		tostring(okS and streaming), tostring(okR and radius), tostring(okM and minRadius),
 		tostring(Config.MaxDistance), tostring(cam.ViewportSize), tostring(cam.FieldOfView)))
+	print(("[Lunyx] DRAWING_OPAQUE_IS_ONE=%s arrows=%s arrowRange=%s"):format(
+		tostring(DRAWING_OPAQUE_IS_ONE), tostring(Config.Arrows.Enabled), tostring(Config.Arrows.MaxDistance)))
 	local camPos = cam.CFrame.Position
 	local now = os.clock()
 	for player, entry in pairs(PlayerCache) do
@@ -1874,7 +1729,7 @@ Env.LunyxEspWhy = function()
 	end
 end
 OnUnload(function()
-	Env.LunyxEspWhy = nil
+	_G.LunyxEspWhy = nil
 end)
 
 pcall(RunService.UnbindFromRenderStep, RunService, "LunyxRender")
@@ -1883,23 +1738,8 @@ OnUnload(function()
 	RunService:UnbindFromRenderStep("LunyxRender")
 end)
 
-do
-local function SafeCreateTracking(p)
-	local ok, err = pcall(CreatePlayerTracking, p)
-	if not ok then
-		warn("[Lunyx] player tracking failed for " .. tostring(p) .. ": " .. tostring(err))
-	end
-end
-
-local function SafeRemoveTracking(p)
-	local ok, err = pcall(RemovePlayerTracking, p)
-	if not ok then
-		warn("[Lunyx] player cleanup failed for " .. tostring(p) .. ": " .. tostring(err))
-	end
-end
-
 for _, p in ipairs(Players:GetPlayers()) do
-	SafeCreateTracking(p)
+	CreatePlayerTracking(p)
 end
 OnUnload(function()
 	local players = {}
@@ -1910,13 +1750,12 @@ OnUnload(function()
 		RemovePlayerTracking(player)
 	end
 end)
-local AddedConn = Players.PlayerAdded:Connect(SafeCreateTracking)
-local RemovingConn = Players.PlayerRemoving:Connect(SafeRemoveTracking)
+local AddedConn = Players.PlayerAdded:Connect(CreatePlayerTracking)
+local RemovingConn = Players.PlayerRemoving:Connect(RemovePlayerTracking)
 OnUnload(function()
 	AddedConn:Disconnect()
 	RemovingConn:Disconnect()
 end)
-end
 
 --// Settings UI
 local FM, FB = Enum.Font.GothamMedium, Enum.Font.GothamBold
@@ -2047,24 +1886,17 @@ end
 
 local WIN_W, WIN_H, HEADER_H, SIDE_W = 580, 430, 48, 142
 
-local ScreenGui = Aux.Gui
+local ScreenGui = Make("ScreenGui", {
+	Name = "LunyxESP_UI",
+	ResetOnSpawn = false,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	DisplayOrder = 9999999,
+	IgnoreGuiInset = true,
+	Parent = UIParent,
+})
 OnUnload(function()
 	ScreenGui:Destroy()
 end)
-
-do
-	local exec = "unknown"
-	if typeof(identifyexecutor) == "function" then
-		local okId, name, ver = pcall(identifyexecutor)
-		if okId and typeof(name) == "string" then
-			exec = ver and (name .. " " .. tostring(ver)) or name
-		end
-	end
-	local root = Aux.GuiParents[Aux.Gui]
-	local files = typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function"
-	print(("[Lunyx] v%s | executor=%s | ui=%s | renderer=%s | mousemoverel=%s | files=%s | touchOnly=%s"):format(
-		VERSION, exec, root and root[2] or "?", Aux.Renderer, tostring(hasMouseRel), tostring(files), tostring(Aux.TouchOnly)))
-end
 
 local Main = Make("CanvasGroup", {
 	AnchorPoint = Vector2.new(0.5, 0.5),
@@ -2284,34 +2116,11 @@ UIConns[#UIConns + 1] = RunService.Heartbeat:Connect(function(dt)
 		end
 		InfoFps.Text = tostring(fps)
 		InfoPlayers.Text = tostring(count)
-		if not Aux.Unloaded then
-			for gui, root in pairs(Aux.GuiParents) do
-				if gui.Parent == nil then
-					pcall(function()
-						gui.Parent = root[1]
-					end)
-				end
-			end
-		end
 		fpsAcc, fpsFrames = 0, 0
 	end
 end)
 
 --// Window behaviour
-function Aux.Fit()
-	local size = ScreenGui.AbsoluteSize
-	if size.X <= 0 or size.Y <= 0 then
-		return 1
-	end
-	return math.clamp(math.min(1, (size.X - 16) / WIN_W, (size.Y - 16) / WIN_H), 0.4, 1)
-end
-
-UIConns[#UIConns + 1] = ScreenGui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
-	if menuOpen then
-		MainScale.Scale = Aux.Fit()
-	end
-end)
-
 local function SetMenu(open)
 	CloseAnyPopup()
 	if not open and Listening then
@@ -2321,11 +2130,10 @@ local function SetMenu(open)
 	if not open then
 		draggingWindow = false
 		activeSliderUpdater = nil
-		Aux.Pointer = nil
 	end
 	if open then
 		Main.Visible = true
-		Tween(MainScale, { Scale = Aux.Fit() }, 0.22, Enum.EasingStyle.Back)
+		Tween(MainScale, { Scale = 1 }, 0.22, Enum.EasingStyle.Back)
 		Tween(Main, { GroupTransparency = 0 }, 0.18)
 	else
 		Tween(MainScale, { Scale = 0.94 }, 0.14)
@@ -2362,7 +2170,7 @@ CloseBtn.MouseButton1Click:Connect(function()
 end)
 
 Header.InputBegan:Connect(function(input)
-	if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then
+	if input.UserInputType ~= Enum.UserInputType.MouseButton1 then
 		return
 	end
 	local px, py = input.Position.X, input.Position.Y
@@ -2372,7 +2180,6 @@ Header.InputBegan:Connect(function(input)
 	end
 	CloseAnyPopup()
 	draggingWindow = true
-	Aux.Pointer = input
 	dragStart = input.Position
 	startPos = Main.Position
 end)
@@ -2565,9 +2372,8 @@ local function AddSlider(page, labelText, path, minVal, maxVal, step, suffix, on
 
 	Hover(row, hit)
 	hit.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
 			activeSliderUpdater = Update
-			Aux.Pointer = input
 			Update(input.Position.X)
 		end
 	end)
@@ -2884,7 +2690,7 @@ local function AddColor(page, labelText, get, set)
 		bars[key] = { Marker = marker, Grad = grad }
 
 		hit.InputBegan:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then
 				local function Update(x)
 					local pct = math.clamp((x - hit.AbsolutePosition.X) / math.max(hit.AbsoluteSize.X, 1), 0, 1)
 					onValue(pct)
@@ -2892,7 +2698,6 @@ local function AddColor(page, labelText, get, set)
 					set(Color3.fromHSV(h, s, v))
 				end
 				activeSliderUpdater = Update
-				Aux.Pointer = input
 				Update(input.Position.X)
 			end
 		end)
@@ -3118,9 +2923,14 @@ local function ApplyEspColors()
 		data.BoxOutline.Color = Config.Box.OutlineColor
 		data.Name.Color = Config.Name.Color
 		data.Distance.Color = Config.Distance.Color
+		data.Item.Color = Config.Item.Color
+		if data.Arrow then
+			data.Arrow.Color = Config.Arrows.Color
+		end
 		local entry = PlayerCache[player]
 		if entry then
 			entry.LastHpRatio = -1
+			entry.BoxColorApplied = nil
 		end
 	end
 	FOVCircle.Color = Config.Aimbot.FOVColor
@@ -3136,7 +2946,6 @@ local Persist = {
 	{ path = { "TeamCheck" }, kind = "bool" },
 	{ path = { "WallCheck" }, kind = "bool" },
 	{ path = { "Watermark" }, kind = "bool" },
-	{ path = { "TouchButtons" }, kind = "bool" },
 	{ path = { "MaxDistance" }, kind = "num", min = 100, max = 5000 },
 	{ path = { "ToggleKey" }, kind = "enum" },
 	{ path = { "Box", "Enabled" }, kind = "bool" },
@@ -3154,6 +2963,16 @@ local Persist = {
 	{ path = { "Skeleton", "Color" }, kind = "color" },
 	{ path = { "Tracer", "Enabled" }, kind = "bool" },
 	{ path = { "Tracer", "Color" }, kind = "color" },
+	{ path = { "Tracer", "Origin" }, kind = "str", allowed = { "Bottom", "Center", "Top" } },
+	{ path = { "Box", "VisColors" }, kind = "bool" },
+	{ path = { "Box", "VisibleColor" }, kind = "color" },
+	{ path = { "Arrows", "Enabled" }, kind = "bool" },
+	{ path = { "Arrows", "Color" }, kind = "color" },
+	{ path = { "Arrows", "Radius" }, kind = "num", min = 0.25, max = 0.95 },
+	{ path = { "Arrows", "Size" }, kind = "num", min = 8, max = 40 },
+	{ path = { "Arrows", "MaxDistance" }, kind = "num", min = 50, max = 5000 },
+	{ path = { "Item", "Enabled" }, kind = "bool" },
+	{ path = { "Item", "Color" }, kind = "color" },
 	{ path = { "Aimbot", "Enabled" }, kind = "bool" },
 	{ path = { "Aimbot", "ToggleMode" }, kind = "bool" },
 	{ path = { "Aimbot", "VisibilityCheck" }, kind = "bool" },
@@ -3285,9 +3104,6 @@ local Defaults = Serialize()
 
 local function ApplyAll()
 	UpdateStatus()
-	if Aux.Bar then
-		Aux.Bar.Visible = Config.TouchButtons
-	end
 	Watermark.Visible = Config.Watermark
 	StickyEntry = nil
 	ToggleAim = false
@@ -3300,69 +3116,52 @@ local function ApplyAll()
 end
 
 local function ReadConfigFile()
-	local function DecodeConfig(raw)
-	if typeof(raw) ~= "string" or #raw > 262144 then
+	if not canFile then
 		return nil
 	end
-	local okDecode, data = pcall(function()
-		return HttpService:JSONDecode(raw)
-	end)
-	if okDecode and typeof(data) == "table" then
-		return data
-	end
-	return nil
-end
-
-	if canFile then
-		for _, name in ipairs({ CONFIG_FILE, LEGACY_CONFIG_FILE }) do
-			local okExists, exists = pcall(isfile, name)
-			if okExists and exists then
-				local okRead, raw = pcall(readfile, name)
-				local data = okRead and DecodeConfig(raw)
-				if data then
-					return data, "file"
+	for _, name in ipairs({ CONFIG_FILE, LEGACY_CONFIG_FILE }) do
+		local okExists, exists = pcall(isfile, name)
+		if okExists and exists then
+			local okRead, raw = pcall(readfile, name)
+			if okRead and typeof(raw) == "string" and #raw <= 262144 then
+				local okDecode, data = pcall(function() return HttpService:JSONDecode(raw) end)
+				if okDecode and typeof(data) == "table" then
+					return data
 				end
 			end
 		end
-	end
-	local data = DecodeConfig(Env.LunyxSessionConfig)
-	if data then
-		return data, "session"
 	end
 	return nil
 end
 
 local function SaveConfig()
-	local okEnc, json = pcall(function()
-		return HttpService:JSONEncode(Serialize())
-	end)
-	if not okEnc or typeof(json) ~= "string" then
-		Notify("Save failed")
-		return
-	end
-	Env.LunyxSessionConfig = json
 	if not canFile then
-		Notify("Saved for this session only (no file access)")
+		Notify("No file access in this executor")
 		return
 	end
 	local ok = pcall(function()
+		local json = HttpService:JSONEncode(Serialize())
 		writefile(CONFIG_FILE, json)
 		if readfile(CONFIG_FILE) ~= json then
 			error("readback mismatch")
 		end
 	end)
-	Notify(ok and "Config saved" or "Saved for this session only (file write failed)")
+	Notify(ok and "Config saved" or "Save failed")
 end
 
 local function LoadConfig()
-	local data, source = ReadConfigFile()
+	if not canFile then
+		Notify("No file access in this executor")
+		return
+	end
+	local data = ReadConfigFile()
 	if not data then
 		Notify("No saved config found")
 		return
 	end
 	local applied = Deserialize(data)
 	ApplyAll()
-	Notify(("Config loaded from %s (%d values)"):format(source, applied))
+	Notify(("Config loaded (%d values)"):format(applied))
 end
 
 --// Build pages
@@ -3442,6 +3241,18 @@ AddSlider(PageVis, "Max Range", { "MaxDistance" }, 100, 5000, 10, "st")
 AddSection(PageVis, "Extras")
 AddToggle(PageVis, "Skeleton", { "Skeleton", "Enabled" })
 AddToggle(PageVis, "Tracer Lines", { "Tracer", "Enabled" })
+AddCycle(PageVis, "Tracer Origin", { "Tracer", "Origin" }, {
+	{ label = "BOTTOM", value = "Bottom" },
+	{ label = "CENTER", value = "Center" },
+	{ label = "TOP",    value = "Top" },
+})
+AddToggle(PageVis, "Held Item", { "Item", "Enabled" })
+AddToggle(PageVis, "Visible Color", { "Box", "VisColors" })
+AddSection(PageVis, "360 Off-screen Arrows")
+AddToggle(PageVis, "Arrows", { "Arrows", "Enabled" })
+AddSlider(PageVis, "Arrow Range", { "Arrows", "MaxDistance" }, 50, 5000, 10, "st")
+AddSlider(PageVis, "Arrow Radius", { "Arrows", "Radius" }, 0.25, 0.95, 0.05, "")
+AddSlider(PageVis, "Arrow Size", { "Arrows", "Size" }, 8, 40, 1, "px")
 AddSection(PageVis, "Sizing")
 AddSlider(PageVis, "Box Thickness", { "Box", "Thickness" }, 1, 4, 1, "px")
 AddSlider(PageVis, "HP Bar Width", { "HealthBar", "Width" }, 1, 6, 1, "px")
@@ -3516,6 +3327,18 @@ end)
 AddColor(PageCol, "Tracer", function() return Config.Tracer.Color end, function(c)
 	Config.Tracer.Color = c
 end)
+AddColor(PageCol, "Arrow", function() return Config.Arrows.Color end, function(c)
+	Config.Arrows.Color = c
+	ApplyEspColors()
+end)
+AddColor(PageCol, "Box (visible)", function() return Config.Box.VisibleColor end, function(c)
+	Config.Box.VisibleColor = c
+	ApplyEspColors()
+end)
+AddColor(PageCol, "Held Item", function() return Config.Item.Color end, function(c)
+	Config.Item.Color = c
+	ApplyEspColors()
+end)
 AddSection(PageCol, "Aimbot")
 AddColor(PageCol, "FOV Ring", function() return Config.Aimbot.FOVColor end, function(c)
 	Config.Aimbot.FOVColor = c
@@ -3527,11 +3350,6 @@ AddSection(PageSet, "Menu")
 AddKeybind(PageSet, "Menu Key", { "ToggleKey" }, false, function() UpdateKeyHint() end)
 AddToggle(PageSet, "Watermark", { "Watermark" }, function(v)
 	Watermark.Visible = v
-end)
-AddToggle(PageSet, "On-screen buttons", { "TouchButtons" }, function(v)
-	if Aux.Bar then
-		Aux.Bar.Visible = v
-	end
 end)
 AddSection(PageSet, "Config")
 AddButton(PageSet, "Save Config", SaveConfig)
@@ -3547,71 +3365,10 @@ AddButton(PageSet, "Unload", Unload, UI.Bad)
 SelectTab("Aimbot")
 SetMenu(true)
 
---// Touch controls
-do
-Aux.Bar = Make("Frame", {
-	Name = "Aux.Bar", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -20, 0.5, 0),
-	Size = UDim2.fromOffset(64, 140), BackgroundTransparency = 1, Visible = Config.TouchButtons, ZIndex = 20,
-	Parent = ScreenGui,
-})
-
-local function TouchButton(label, y)
-	local btn = Make("TextButton", {
-		Position = UDim2.fromOffset(0, y), Size = UDim2.fromOffset(64, 64), BackgroundColor3 = UI.BgMain,
-		BackgroundTransparency = 0.15, AutoButtonColor = false, Font = FB, Text = label, TextColor3 = UI.Text,
-		TextSize = 14, ZIndex = 20, Parent = Aux.Bar,
-	})
-	Round(btn, 14)
-	local st = Stroke(btn, UI.Accent, 1.5)
-	Theme(function()
-		st.Color = UI.Accent
-	end)
-	return btn
-end
-
-local TouchMenuBtn = TouchButton("MENU", 0)
-local TouchAimBtn = TouchButton("AIM", 76)
-
-TouchMenuBtn.Activated:Connect(function()
-	SetMenu(not menuOpen)
-end)
-
-TouchAimBtn.InputBegan:Connect(function(input)
-	local t = input.UserInputType
-	if t ~= Enum.UserInputType.Touch and t ~= Enum.UserInputType.MouseButton1 then
-		return
-	end
-	if not Config.Aimbot.Enabled then
-		Notify("Aimbot is off")
-		return
-	end
-	if Config.Aimbot.ToggleMode then
-		ToggleAim = not ToggleAim
-		return
-	end
-	Aux.AimHeld = true
-	Aux.AimInput = input
-end)
-
-UIConns[#UIConns + 1] = RunService.Heartbeat:Connect(function()
-	if Aux.Bar.Visible then
-		TouchAimBtn.BackgroundColor3 = AimHolding and UI.Accent or UI.BgMain
-	end
-end)
-
-Aux.TripHook = function()
-	Notify("Aimbot disabled after repeated errors - see output")
-	for _, fn in ipairs(Refreshers) do
-		pcall(fn)
-	end
-end
-
-end
-
 --// Input
 local InputBeganConn = UserInputService.InputBegan:Connect(function(input, processed)
 	if Listening then
-		pcall(Listening.Capture, input)
+		Listening.Capture(input)
 		return
 	end
 	if Config.Aimbot.ToggleMode and Config.Aimbot.Enabled and not UserInputService:GetFocusedTextBox() then
@@ -3632,31 +3389,21 @@ local InputBeganConn = UserInputService.InputBegan:Connect(function(input, proce
 end)
 
 local InputChangedConn = UserInputService.InputChanged:Connect(function(input)
-	local ut = input.UserInputType
-	if ut ~= Enum.UserInputType.MouseMovement and not (ut == Enum.UserInputType.Touch and (Aux.Pointer == nil or input == Aux.Pointer)) then
-		return
-	end
-	if draggingWindow then
-		local delta = input.Position - dragStart
-		Main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
-	end
-	if activeSliderUpdater then
-		activeSliderUpdater(input.Position.X)
+	if input.UserInputType == Enum.UserInputType.MouseMovement then
+		if draggingWindow then
+			local delta = input.Position - dragStart
+			Main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+		if activeSliderUpdater then
+			activeSliderUpdater(input.Position.X)
+		end
 	end
 end)
 
 local InputEndedConn = UserInputService.InputEnded:Connect(function(input)
-	local t = input.UserInputType
-	local isMouse = (t == Enum.UserInputType.MouseButton1)
-	local isTouch = (t == Enum.UserInputType.Touch)
-	if isMouse or (isTouch and (Aux.Pointer == nil or input == Aux.Pointer)) then
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
 		draggingWindow = false
 		activeSliderUpdater = nil
-		Aux.Pointer = nil
-	end
-	if Aux.AimInput and (input == Aux.AimInput or (isMouse and Aux.AimInput.UserInputType == Enum.UserInputType.MouseButton1)) then
-		Aux.AimHeld = false
-		Aux.AimInput = nil
 	end
 end)
 
@@ -3668,9 +3415,6 @@ UIConns[#UIConns + 1] = UserInputService.WindowFocusReleased:Connect(function()
 	MouseRemX, MouseRemY = 0, 0
 	draggingWindow = false
 	activeSliderUpdater = nil
-	Aux.Pointer = nil
-	Aux.AimHeld = false
-	Aux.AimInput = nil
 	CloseAnyPopup()
 	if Listening then
 		Listening = nil
