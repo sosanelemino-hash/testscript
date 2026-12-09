@@ -1,4 +1,4 @@
---// Lunyx v0.1.0
+--// Lunyx v0.1.1
 -- 0.0.3: cache and lifetime fixes, skeleton + tracer ESP, header drag fix, stable config filename.
 -- 0.0.4: angular aim steering, max-turn-speed cap, smoothed velocity prediction, projectile
 --        lead solver, Auto aim bone, target priority modes, switch hysteresis, hold/toggle,
@@ -19,11 +19,10 @@
 --        ignores keys typed into a text box; menu close drops drag and slider state; config files
 --        are size-capped on read and verified by readback on save; re-execution runs the old
 --        cleanup before destroying the old GUI; the debug dump helper is type- and size-bounded.
--- 0.1.0: Off-screen arrows (bearing ring, front is up) for players outside the viewport or behind
---        the camera; hidden/visible box colors; held-item label (Tool instances only); tracer
---        origin option; health bar hidden when health is unreadable instead of showing full;
---        tracer/skeleton opacity fixed (Drawing Transparency 1 = opaque); _G.LunyxFindHealth()
---        lists health-like attributes/values so Adapter can be filled from real data.
+
+-- 0.1.1: Low-end pass. ESP redraw rate is now a setting (default 30 Hz; aimbot still runs every frame);
+--        skeleton no longer builds strings or hides/re-shows every line every frame; tracer only writes
+--        properties when they change; ESP is skipped entirely while the master toggle is off.
 
 --// Services
 local Players = game:GetService("Players")
@@ -61,7 +60,7 @@ if not (Drawing and Drawing.new) then
 	return
 end
 
-local VERSION = "0.1.0"
+local VERSION = "0.1.1"
 
 --// Lifetime
 local Cleanups = {}
@@ -92,14 +91,12 @@ local Config = {
 	WallCheck = false,
 	EspVisInterval = 0.08,
 	MaxDistance = 1200,
-	ESPInterval = 0,
+	ESPInterval = 1 / 30,
 	ToggleKey = Enum.KeyCode.RightShift,
 
 	Box = {
 		Enabled = true,
 		Color = Color3.fromRGB(115, 175, 255),
-		HiddenColor = Color3.fromRGB(255, 120, 90),
-		VisColors = false,
 		OutlineColor = Color3.fromRGB(8, 10, 14),
 		Thickness = 1,
 		WidthRatio = 0.56,
@@ -132,18 +129,6 @@ local Config = {
 		Enabled = false,
 		Color = Color3.fromRGB(115, 175, 255),
 		Thickness = 1.5,
-		Origin = "Bottom", -- "Bottom" or "Center"
-	},
-	Arrows = {
-		Enabled = true,
-		Color = Color3.fromRGB(255, 205, 90),
-		Radius = 170,
-		Size = 14,
-	},
-	Item = {
-		Enabled = false,
-		Color = Color3.fromRGB(255, 205, 90),
-		Size = 12,
 	},
 
 	Aimbot = {
@@ -178,7 +163,6 @@ local Config = {
 }
 
 --// Game Adapter
--- UNKNOWN for Apocalypse Rising 2: fill these from _G.LunyxFindHealth / _G.LunyxDumpCharacter output.
 local Adapter = {
 	HealthAttribute = nil,
 	MaxHealthAttribute = nil,
@@ -273,48 +257,6 @@ end
 
 OnUnload(function()
 	_G.LunyxDumpCharacter = nil
-end)
-
--- Prints candidates only; nothing is applied automatically.
-_G.LunyxFindHealth = function(playerName)
-	local p = typeof(playerName) == "string" and Players:FindFirstChild(playerName) or nil
-	if not (p and p:IsA("Player")) then
-		warn("[Lunyx] usage: _G.LunyxFindHealth('PlayerName')")
-		return
-	end
-	local function looksLikeHealth(name)
-		local n = string.lower(name)
-		return n:find("health", 1, true) or n:find("hp", 1, true) or n:find("vital", 1, true) or n:find("blood", 1, true)
-	end
-	local found = 0
-	local char = p.Character
-	for _, owner in ipairs({ char, p }) do
-		if owner then
-			local label = (owner == p) and "player attr" or "char attr"
-			for k, v in pairs(owner:GetAttributes()) do
-				if typeof(v) == "number" and looksLikeHealth(k) then
-					found += 1
-					print(label, owner:GetFullName(), k, v)
-				end
-			end
-			for i, d in ipairs(owner:GetDescendants()) do
-				if i > 1500 then
-					print("... truncated at 1500 descendants")
-					break
-				end
-				if d:IsA("ValueBase") and typeof(d.Value) == "number" and looksLikeHealth(d.Name) then
-					found += 1
-					print("value object", d.ClassName, d:GetFullName(), d.Value)
-				end
-			end
-		end
-	end
-	if found == 0 then
-		print("[Lunyx] no name matches; run _G.LunyxDumpCharacter('" .. p.Name .. "') and read the full list")
-	end
-end
-OnUnload(function()
-	_G.LunyxFindHealth = nil
 end)
 
 --// Shared Raycast Filter
@@ -438,6 +380,7 @@ local R6_BONES = {
 local BONE_NAMES = {}
 for _, list in ipairs({ R15_BONES, R6_BONES }) do
 	for _, pair in ipairs(list) do
+		pair[3] = pair[1] .. "|" .. pair[2]
 		BONE_NAMES[pair[1]] = true
 		BONE_NAMES[pair[2]] = true
 	end
@@ -521,9 +464,6 @@ local function BindCharacter(player, entry, character)
 	entry.LastHpRatio = -1
 	entry.LastFillH = -1
 	entry.LastStuds = -1
-	entry.LastBoxVis = nil
-	entry.LastItemTime = 0
-	entry.ItemName = ""
 	entry.PeakHp = nil
 	entry.CurrentAimPartName = nil
 	entry.CurrentAimPart = nil
@@ -653,23 +593,7 @@ local function BuildEspDrawings(player)
 			Tracer = mk("Line", {
 				Thickness = Config.Tracer.Thickness,
 				Color = Config.Tracer.Color,
-				Transparency = 0.9,
-				Visible = false,
-			}),
-			Item = mk("Text", {
-				Center = true,
-				Outline = true,
-				OutlineColor = Color3.fromRGB(8, 10, 14),
-				Font = Drawing.Fonts.Plex,
-				Size = Config.Item.Size,
-				Color = Config.Item.Color,
-				Visible = false,
-			}),
-			Arrow = mk("Triangle", {
-				Filled = true,
-				Thickness = 1,
-				Color = Config.Arrows.Color,
-				Transparency = 1,
+				Transparency = 0.2,
 				Visible = false,
 			}),
 			Bones = {},
@@ -714,10 +638,6 @@ local function CreatePlayerTracking(player)
 		LastY = -1,
 		LastW = -1,
 		LastH = -1,
-		LastBoxVis = nil,
-		LastItemTime = 0,
-		ItemName = "",
-		HpKnown = false,
 		CurrentAimPartName = nil,
 		CurrentAimPart = nil,
 		CurrentAimPartIsFallback = false,
@@ -763,7 +683,7 @@ local function CreatePlayerTracking(player)
 	ESPCache[player] = data
 end
 
-local function HideESP(data, keepArrow)
+local function HideESP(data)
 	if data.BoxOutline.Visible then data.BoxOutline.Visible = false end
 	if data.Box.Visible then data.Box.Visible = false end
 	if data.HealthOutline.Visible then data.HealthOutline.Visible = false end
@@ -771,8 +691,6 @@ local function HideESP(data, keepArrow)
 	if data.Name.Visible then data.Name.Visible = false end
 	if data.Distance.Visible then data.Distance.Visible = false end
 	if data.Tracer.Visible then data.Tracer.Visible = false end
-	if data.Item.Visible then data.Item.Visible = false end
-	if not keepArrow and data.Arrow.Visible then data.Arrow.Visible = false end
 	for _, line in pairs(data.Bones) do
 		if line.Visible then
 			line.Visible = false
@@ -970,7 +888,7 @@ local function IsAimVisible(entry, originPos, targetPos, now)
 end
 
 local function IsEspVisible(entry, originPos, targetPos, now)
-	if not (Config.WallCheck or Config.Box.VisColors) then
+	if not Config.WallCheck then
 		return true
 	end
 	if (now - entry.LastEspVisTime) < Config.EspVisInterval then
@@ -998,11 +916,9 @@ local function IsEntryValid(entry, player, forEsp)
 			return false
 		end
 		entry.Hp, entry.MaxHp = hp, maxHp
-		entry.HpKnown = true
 	elseif not forEsp then
 		return false
 	else
-		entry.HpKnown = false
 		entry.Hp = entry.Hp or 1
 		entry.MaxHp = entry.MaxHp or 1
 	end
@@ -1302,91 +1218,64 @@ local function UpdateBones(entry, data)
 	local list = (entry.RigType == Enum.HumanoidRigType.R15 and R15_BONES)
 		or (entry.RigType == Enum.HumanoidRigType.R6 and R6_BONES)
 		or nil
+	local bones = data.Bones
 	if not list or not entry.BoneParts then
-		for _, line in pairs(data.Bones) do
+		for _, line in pairs(bones) do
 			if line.Visible then line.Visible = false end
 		end
 		return
 	end
 
 	local color = Config.Skeleton.Color
-	for _, line in pairs(data.Bones) do
-		if line.Visible then line.Visible = false end
+	local thick = Config.Skeleton.Thickness
+	local parts = entry.BoneParts
+	local cam = Camera
+	local used = entry.BoneUsed
+	if not used then
+		used = {}
+		entry.BoneUsed = used
 	end
+	table.clear(used)
 
 	for _, pair in ipairs(list) do
-		local a = entry.BoneParts[pair[1]]
-		local b = entry.BoneParts[pair[2]]
+		local a = parts[pair[1]]
+		local b = parts[pair[2]]
 		if a and b and a.Parent and b.Parent then
-			local pa = Camera:WorldToViewportPoint(a.Position)
-			local pb = Camera:WorldToViewportPoint(b.Position)
+			local pa = cam:WorldToViewportPoint(a.Position)
+			local pb = cam:WorldToViewportPoint(b.Position)
 			if pa.Z > 0 and pb.Z > 0 then
-				local key = pair[1] .. "|" .. pair[2]
-				local line = data.Bones[key]
+				local key = pair[3]
+				local line = bones[key]
 				if not line then
 					line = NewDrawing("Line", {
-						Thickness = Config.Skeleton.Thickness,
-						Transparency = 0.85,
+						Thickness = thick,
+						Transparency = 0.15,
 						Color = color,
 						Visible = false,
 					})
-					data.Bones[key] = line
+					bones[key] = line
 				end
 				line.From = Vector2.new(pa.X, pa.Y)
 				line.To = Vector2.new(pb.X, pb.Y)
-				line.Color = color
-				line.Visible = true
+				if line.Color ~= color then line.Color = color end
+				if line.Thickness ~= thick then line.Thickness = thick end
+				if not line.Visible then line.Visible = true end
+				used[key] = true
 			end
+		end
+	end
+
+	for key, line in pairs(bones) do
+		if not used[key] and line.Visible then
+			line.Visible = false
 		end
 	end
 end
 
 --// Render Loop
 local lastESPUpdate = 0
+local EspAllHidden = false
 local lastAimWarn = 0
-
--- Horizontal bearing arrow: straight ahead is up on screen, behind you is down.
-local function DrawArrow(data, camCF, rootPos, studs)
-	local cfg = Config.Arrows
-	if not cfg.Enabled then
-		return false
-	end
-	local look, right = camCF.LookVector, camCF.RightVector
-	local lm = math.sqrt(look.X * look.X + look.Z * look.Z)
-	local rm = math.sqrt(right.X * right.X + right.Z * right.Z)
-	if lm < 0.05 or rm < 0.05 then
-		return false -- camera looking straight up/down, bearing undefined
-	end
-	local d = rootPos - camCF.Position
-	local fwd = (look.X * d.X + look.Z * d.Z) / lm
-	local rgt = (right.X * d.X + right.Z * d.Z) / rm
-	local len = math.sqrt(fwd * fwd + rgt * rgt)
-	if len ~= len or len < 1e-3 then
-		return false
-	end
-	local dirX, dirY = rgt / len, -fwd / len
-
-	local vp = Camera.ViewportSize
-	local size = cfg.Size
-	local radius = math.min(cfg.Radius, math.min(vp.X, vp.Y) * 0.5 - size - 8)
-	if radius < size then
-		return false
-	end
-	local cx, cy = vp.X * 0.5, vp.Y * 0.5
-	local px, py = cx + dirX * radius, cy + dirY * radius
-	local perpX, perpY = -dirY, dirX
-	local bx, by = px - dirX * size * 0.5, py - dirY * size * 0.5
-
-	local arrow = data.Arrow
-	arrow.PointA = Vector2.new(px + dirX * size, py + dirY * size)
-	arrow.PointB = Vector2.new(bx + perpX * size * 0.6, by + perpY * size * 0.6)
-	arrow.PointC = Vector2.new(bx - perpX * size * 0.6, by - perpY * size * 0.6)
-	arrow.Transparency = math.clamp(1 - (studs / math.max(Config.MaxDistance, 1)) * 0.6, 0.35, 1)
-	if not arrow.Visible then
-		arrow.Visible = true
-	end
-	return true
-end
 
 local function DrawPlayerEsp(player, entry, data, now, camPos, maxRangeSq, showBox, showHp, showName, showDist, showTracer, showSkeleton)
 	if not Config.Enabled or (Config.Ignore.ESP and IsIgnored(player)) or not IsEntryValid(entry, player, true) then
@@ -1407,22 +1296,16 @@ local function DrawPlayerEsp(player, entry, data, now, camPos, maxRangeSq, showB
 		return
 	end
 
-	local x, y, w, h = GetBoundingBox(entry)
-	local vp = Camera.ViewportSize
-	if not x or x + w < 0 or x > vp.X or y + h < 0 or y > vp.Y then
-		HideESP(data, true)
-		if not DrawArrow(data, Camera.CFrame, rootPos, math.sqrt(distSq)) and data.Arrow.Visible then
-			data.Arrow.Visible = false
+	if Config.WallCheck then
+		local checkPart = (entry.Head and entry.Head.Parent) and entry.Head or entry.RootPart
+		if not IsEspVisible(entry, camPos, checkPart.Position, now) then
+			HideESP(data)
+			return
 		end
-		return
-	end
-	if data.Arrow.Visible then
-		data.Arrow.Visible = false
 	end
 
-	local checkPart = (entry.Head and entry.Head.Parent) and entry.Head or entry.RootPart
-	local visible = IsEspVisible(entry, camPos, checkPart.Position, now)
-	if Config.WallCheck and not visible then
+	local x, y, w, h = GetBoundingBox(entry)
+	if not x then
 		HideESP(data)
 		return
 	end
@@ -1441,11 +1324,6 @@ local function DrawPlayerEsp(player, entry, data, now, camPos, maxRangeSq, showB
 		if data.BoxOutline.Thickness ~= thick + 2 then
 			data.BoxOutline.Thickness = thick + 2
 		end
-		local boxVis = visible or not Config.Box.VisColors
-		if entry.LastBoxVis ~= boxVis then
-			entry.LastBoxVis = boxVis
-			data.Box.Color = boxVis and Config.Box.Color or Config.Box.HiddenColor
-		end
 		if geomChanged or not data.Box.Visible then
 			data.BoxOutline.Position = Vector2.new(x, y)
 			data.BoxOutline.Size = Vector2.new(w, h)
@@ -1461,7 +1339,7 @@ local function DrawPlayerEsp(player, entry, data, now, camPos, maxRangeSq, showB
 		data.Box.Visible = false
 	end
 
-	if showHp and entry.HpKnown then
+	if showHp then
 		local hp, maxHp = entry.Hp, entry.MaxHp
 		local hpRatio = math.clamp((hp or 0) / math.max(maxHp or 1, 1), 0, 1)
 		local barW = Config.HealthBar.Width
@@ -1523,35 +1401,16 @@ local function DrawPlayerEsp(player, entry, data, now, camPos, maxRangeSq, showB
 		data.Distance.Visible = false
 	end
 
-	if Config.Item.Enabled then
-		if (now - (entry.LastItemTime or 0)) >= 0.25 then
-			entry.LastItemTime = now
-			local tool = entry.Character and entry.Character:FindFirstChildOfClass("Tool")
-			entry.ItemName = tool and tool.Name or ""
-		end
-		local itemName = entry.ItemName or ""
-		if itemName ~= "" then
-			if data.Item.Text ~= itemName then
-				data.Item.Text = itemName
-			end
-			data.Item.Position = Vector2.new(midX, y + h + 3 + (showDist and (Config.Distance.Size + 2) or 0))
-			if not data.Item.Visible then
-				data.Item.Visible = true
-			end
-		elseif data.Item.Visible then
-			data.Item.Visible = false
-		end
-	elseif data.Item.Visible then
-		data.Item.Visible = false
-	end
-
 	if showTracer then
-		local originY = (Config.Tracer.Origin == "Center") and (vp.Y * 0.5) or vp.Y
-		data.Tracer.From = Vector2.new(vp.X * 0.5, originY)
-		data.Tracer.To = Vector2.new(midX, y + h)
-		data.Tracer.Color = Config.Tracer.Color
-		data.Tracer.Transparency = 0.9
-		data.Tracer.Visible = true
+		local tracer = data.Tracer
+		local vp = Camera.ViewportSize
+		if geomChanged or not tracer.Visible then
+			tracer.From = Vector2.new(vp.X * 0.5, vp.Y)
+			tracer.To = Vector2.new(midX, y + h)
+		end
+		local tc = Config.Tracer.Color
+		if tracer.Color ~= tc then tracer.Color = tc end
+		if not tracer.Visible then tracer.Visible = true end
 	else
 		data.Tracer.Visible = false
 	end
@@ -1617,6 +1476,17 @@ local function OnRender(dt)
 	local showTracer = Config.Enabled and Config.Tracer.Enabled
 	local showSkeleton = Config.Enabled and Config.Skeleton.Enabled
 
+	if not Config.Enabled then
+		if not EspAllHidden then
+			for _, data in pairs(ESPCache) do
+				pcall(HideESP, data)
+			end
+			EspAllHidden = true
+		end
+		return
+	end
+	EspAllHidden = false
+
 	for player, entry in pairs(PlayerCache) do
 		local data = ESPCache[player]
 		if data then
@@ -1672,7 +1542,7 @@ _G.LunyxEspWhy = function()
 					reason = ("drawn: box %dx%d px"):format(w, h)
 				else
 					local sp = cam:WorldToViewportPoint(entry.RootPart.Position)
-					reason = sp.Z <= 0 and "behind camera (arrow if enabled)" or "box under minimum size"
+					reason = sp.Z <= 0 and "behind camera" or "box under minimum size"
 				end
 			end
 		end
@@ -2874,12 +2744,9 @@ local function ApplyEspColors()
 		data.BoxOutline.Color = Config.Box.OutlineColor
 		data.Name.Color = Config.Name.Color
 		data.Distance.Color = Config.Distance.Color
-		data.Item.Color = Config.Item.Color
-		data.Arrow.Color = Config.Arrows.Color
 		local entry = PlayerCache[player]
 		if entry then
 			entry.LastHpRatio = -1
-			entry.LastBoxVis = nil
 		end
 	end
 	FOVCircle.Color = Config.Aimbot.FOVColor
@@ -2899,8 +2766,6 @@ local Persist = {
 	{ path = { "ToggleKey" }, kind = "enum" },
 	{ path = { "Box", "Enabled" }, kind = "bool" },
 	{ path = { "Box", "Color" }, kind = "color" },
-	{ path = { "Box", "HiddenColor" }, kind = "color" },
-	{ path = { "Box", "VisColors" }, kind = "bool" },
 	{ path = { "Box", "Thickness" }, kind = "num", min = 1, max = 4 },
 	{ path = { "HealthBar", "Enabled" }, kind = "bool" },
 	{ path = { "HealthBar", "HighColor" }, kind = "color" },
@@ -2914,13 +2779,6 @@ local Persist = {
 	{ path = { "Skeleton", "Color" }, kind = "color" },
 	{ path = { "Tracer", "Enabled" }, kind = "bool" },
 	{ path = { "Tracer", "Color" }, kind = "color" },
-	{ path = { "Tracer", "Origin" }, kind = "str", allowed = { "Bottom", "Center" } },
-	{ path = { "Arrows", "Enabled" }, kind = "bool" },
-	{ path = { "Arrows", "Color" }, kind = "color" },
-	{ path = { "Arrows", "Radius" }, kind = "num", min = 60, max = 500 },
-	{ path = { "Arrows", "Size" }, kind = "num", min = 8, max = 32 },
-	{ path = { "Item", "Enabled" }, kind = "bool" },
-	{ path = { "Item", "Color" }, kind = "color" },
 	{ path = { "Aimbot", "Enabled" }, kind = "bool" },
 	{ path = { "Aimbot", "ToggleMode" }, kind = "bool" },
 	{ path = { "Aimbot", "VisibilityCheck" }, kind = "bool" },
@@ -2947,6 +2805,7 @@ local Persist = {
 	{ path = { "Aimbot", "HoldKey" }, kind = "enum", allowMouse = true },
 	{ path = { "Ignore", "Aimbot" }, kind = "bool" },
 	{ path = { "Ignore", "ESP" }, kind = "bool" },
+	{ path = { "ESPInterval" }, kind = "num", min = 0, max = 0.1 },
 }
 
 local function ColorToArray(c)
@@ -3186,21 +3045,13 @@ end)
 AddToggle(PageVis, "ESP Wall Check", { "WallCheck" })
 AddToggle(PageVis, "Team Check", { "TeamCheck" })
 AddSlider(PageVis, "Max Range", { "MaxDistance" }, 100, 5000, 10, "st")
+AddSlider(PageVis, "ESP Interval (0 = every frame)", { "ESPInterval" }, 0, 0.1, 0.005, "s")
 AddSection(PageVis, "Extras")
 AddToggle(PageVis, "Skeleton", { "Skeleton", "Enabled" })
 AddToggle(PageVis, "Tracer Lines", { "Tracer", "Enabled" })
-AddCycle(PageVis, "Tracer Origin", { "Tracer", "Origin" }, {
-	{ label = "BOTTOM", value = "Bottom" },
-	{ label = "CENTER", value = "Center" },
-})
-AddToggle(PageVis, "Off-screen Arrows", { "Arrows", "Enabled" })
-AddToggle(PageVis, "Hidden/Visible Colors", { "Box", "VisColors" }, function() ApplyEspColors() end)
-AddToggle(PageVis, "Held Item", { "Item", "Enabled" })
 AddSection(PageVis, "Sizing")
 AddSlider(PageVis, "Box Thickness", { "Box", "Thickness" }, 1, 4, 1, "px")
 AddSlider(PageVis, "HP Bar Width", { "HealthBar", "Width" }, 1, 6, 1, "px")
-AddSlider(PageVis, "Arrow Radius", { "Arrows", "Radius" }, 60, 500, 5, "px")
-AddSlider(PageVis, "Arrow Size", { "Arrows", "Size" }, 8, 32, 1, "px")
 
 -- Ignore
 AddSection(PageIgn, "Ignore List")
@@ -3250,10 +3101,6 @@ AddColor(PageCol, "Box", function() return Config.Box.Color end, function(c)
 	Config.Box.Color = c
 	ApplyEspColors()
 end)
-AddColor(PageCol, "Box (hidden)", function() return Config.Box.HiddenColor end, function(c)
-	Config.Box.HiddenColor = c
-	ApplyEspColors()
-end)
 AddColor(PageCol, "Name", function() return Config.Name.Color end, function(c)
 	Config.Name.Color = c
 	ApplyEspColors()
@@ -3275,14 +3122,6 @@ AddColor(PageCol, "Skeleton", function() return Config.Skeleton.Color end, funct
 end)
 AddColor(PageCol, "Tracer", function() return Config.Tracer.Color end, function(c)
 	Config.Tracer.Color = c
-end)
-AddColor(PageCol, "Arrows", function() return Config.Arrows.Color end, function(c)
-	Config.Arrows.Color = c
-	ApplyEspColors()
-end)
-AddColor(PageCol, "Held Item", function() return Config.Item.Color end, function(c)
-	Config.Item.Color = c
-	ApplyEspColors()
 end)
 AddSection(PageCol, "Aimbot")
 AddColor(PageCol, "FOV Ring", function() return Config.Aimbot.FOVColor end, function(c)
